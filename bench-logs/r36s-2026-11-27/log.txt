@@ -1,0 +1,19 @@
+swapon: /roms/ports/nfsug1/.swapfile: insecure permissions 0777, 0600 suggested.
+swapon: /roms/ports/nfsug1/.swapfile: insecure file owner 1000, 0 (root) suggested.
+swap: /roms/ports/nfsug1/.swapfile on
+[info] NFSU PortMaster 1.0.1 starting, data /roms/ports/nfsug1/gamedata, settings /roms/ports/nfsug1/bench/medium/nfsu.cfg
+[info] mmx self-test passed
+[info] fpu self-test passed (170015 roundings and truncations)
+[info] config skip_intro=on
+[info] config frame_rate=60
+[info] config car_reflection_interval=1
+[info] config timing_log=on
+[info] config show_fps=on
+[info] config benchmark=on
+[info] config benchmark_seconds=60
+[info] config benchmark_exit=on
+[info] config gles_static=on
+[info] config graphics_preset=medium
+/opt/system/Tools/PortMaster/funcs.txt: line 140:  2648 Killed                  $GPTOKEYB2 "nfsu.armhf" > /dev/null 2>&1
+/opt/system/Tools/PortMaster/funcs.txt: line 140:  2946 Killed                  $ESUDO pkill -9 -f gptokeyb
+/opt/system/Tools/PortMaster/funcs.txt: line 140:  2953 Killed                  $ESUDO pkill -9 -f gptokeyb2

@@ -2,15 +2,13 @@
 
 <div align="center">
 
-<img src="assets/logo.png" alt="NFSUG1VITA" width="128" height="128">
-
-<h3 align="center">NFSUG1VITA</h3>
+<h3 align="center">NFSUG1 for PortMaster</h3>
 
 <p align="center">
-  <b>Need for Speed Underground, on the PS Vita</b>
+  <b>Need for Speed Underground on Linux handhelds</b>
   <br />
   <br />
-  A fan port of the PC version of Need for Speed Underground (2003, US and European versions)
+  A fan port of the PC game (2003, version 1.4, US and European), for PortMaster on 32-bit ARM handhelds
   <br />
   <br />
   <a href="#install">Install</a>
@@ -19,142 +17,167 @@
   &nbsp;·&nbsp;
   <a href="#settings">Settings</a>
   &nbsp;·&nbsp;
-  <a href="../../issues">Report Bug</a>
+  <a href="../../issues">Report a bug</a>
 </p>
 
-[![build][build-shield]][build-url]&nbsp;[![downloads][downloads-shield]][downloads-url]&nbsp;[![issues][issues-shield]][issues-url]&nbsp;[![last commit][commit-shield]][commit-url]
-
-[![platform][platform-shield]][platform-url]&nbsp;[![resolution][resolution-shield]][resolution-url]&nbsp;[![renderer][renderer-shield]][renderer-url]&nbsp;[![license][license-shield]][license-url]
+[![platform][platform-shield]][platform-url]&nbsp;[![renderer][renderer-shield]][renderer-url]&nbsp;[![license][license-shield]][license-url]
 
 </div>
 
-> **Version 1.0.1.**
+The port runs the PC game's own code. `Speed.exe` is recompiled into C ahead of time, and a small runtime stands in
+for Windows and Direct3D 9: the game's draws go to OpenGL ES, its sound to SDL. It is built from
+[NDRWhun](https://github.com/NDRWhun)'s NFSUG1VITA, the PS Vita port of the same recompilation; this fork keeps
+only the Linux and OpenGL ES build.
+
+Underground mode, Quick Race, circuits, sprints, drags and drifts all play, with the menus and the race HUD laid out
+for the screen's own aspect ratio.
 
 ## Requirements
 
-- Need for Speed Underground for PC, **US or European, version 1.4** (your own copy)
-- The game's `Speed.exe` must have the **no-DVD patch** applied
-- PS Vita with HENkaku / Ensō and [VitaShell](https://github.com/TheOfficialFloW/VitaShell)
-- About 1.5 GB free on the memory card
-- Overclocking is mandatory, for example with [PSVshell](https://github.com/Electry/PSVshell)
-- [CapUnlocker](https://github.com/GrapheneCt/CapUnlocker) is highly recommended
+- Need for Speed Underground for PC, **patched to version 1.4** (your own copy). These `Speed.exe` files work:
+  - the US or European 1.4 exe;
+  - the copy-protected exe that EA's official 1.4 patch installs (US or European).
+
+  Version 1.0 and the other early versions don't work.
+- A handheld with [PortMaster](https://portmaster.games) and 32-bit ARM (armhf) support: SDL2 and OpenGL ES.
+- About 1.5 GB free on the card for the game, plus 512 MB for a swap file on devices with little swap.
+
+Tested on an R36S (RK3326, dArkOS) and an Anbernic RG34XX (Knulli).
 
 ## Install
 
-1. Install `NFSUG1VITA.vpk` with VitaShell.
-2. Create the folder `ux0:data/NFSUG1VITA/` in VitaShell (or start the game once; it creates the folder and closes).
-3. On your PC, open the game folder (the one with `Speed.exe`) and copy **everything inside it** to
-   `ux0:data/NFSUG1VITA/` (VitaShell's FTP or USB mode works). `Speed.exe` must end up at
-   `ux0:data/NFSUG1VITA/Speed.exe`.
-4. Start the game from the home screen.
+1. Copy the `nfsug1` folder and `NFSUG1.sh` from the release zip into your `ports` folder (or install the zip with
+   PortMaster).
+2. Copy the whole installed game folder (the one holding `Speed.exe`, `Cars`, `Tracks`, `Movies` and the rest) into
+   `ports/nfsug1/gamedata/`. `Speed.exe` must end up at `ports/nfsug1/gamedata/Speed.exe`.
+3. Start **Need for Speed: Underground** from the Ports menu.
 
-If the game closes right away, `ux0:data/NFSUG1VITA/nfsug1vita.log` says what is missing.
+The package holds no game data. If the game closes at once, `ports/nfsug1/log.txt` and `ports/nfsug1/nfsu.log`
+say why.
 
 ## Controls
 
-### Menus
+The face buttons are read by position (bottom, right, left, top), whatever letters your handheld prints on them.
+The menus and help texts show B, A, Y and X for them, as most of these handhelds label them.
 
-| Button | Action |
-|--------|--------|
-| <img src="assets/icons/dpad-up.svg" width="20" alt="D-pad"> | Move |
-| <img src="assets/icons/cross.svg" width="20" alt="Cross"> | Select |
-| <img src="assets/icons/circle.svg" width="20" alt="Circle"> | Back |
-| <img src="assets/icons/triangle.svg" width="20" alt="Triangle"> | Extra option on the screen (Customize, Stock, …) |
-| <img src="assets/icons/start.svg" width="20" alt="Start"> | Start, skip movie |
-| <img src="assets/icons/rstick.svg" width="20" alt="Right stick"> | Turn the car view (garage, car select); the further, the faster |
+| Button | Driving | Menus |
+| --- | --- | --- |
+| Left stick, D-pad Left / Right | Steer | Move |
+| Bottom (B) | Accelerate | Select |
+| Left (Y) | Brake, reverse | |
+| Right (A) | Nitrous | Back |
+| Top (X) | Change camera | The screen's extra option (Customize, Delete, …) |
+| R1 / L1 | Handbrake / look back | |
+| R2 / L2 | Shift up / down | |
+| D-pad Up / Down, right stick up / down | Shift up / down | Move, turn the car view |
+| Select | Reset the car to the track | |
+| Start | Pause | Start, skip a movie |
+| Select + Start, held a second | Quit | Quit |
+| Select + R1 | Swap the D-pad and the left stick | |
+| Select + L1 | Show or hide the frame rate meter | |
 
-### Driving
+Options > Controller remaps the driving controls, and the profile keeps them.
 
-| Button | Action |
-|--------|--------|
-| <img src="assets/icons/r.svg" width="20" alt="R"> | Accelerate |
-| <img src="assets/icons/l.svg" width="20" alt="L"> | Brake / reverse |
-| <img src="assets/icons/lstick.svg" width="20" alt="Left stick"> <img src="assets/icons/dpad-left.svg" width="20" alt="D-pad left"> <img src="assets/icons/dpad-right.svg" width="20" alt="D-pad right"> | Steer |
-| <img src="assets/icons/cross.svg" width="20" alt="Cross"> | Nitrous |
-| <img src="assets/icons/square.svg" width="20" alt="Square"> | Handbrake |
-| <img src="assets/icons/circle.svg" width="20" alt="Circle"> | Look back |
-| <img src="assets/icons/triangle.svg" width="20" alt="Triangle"> | Change camera |
-| <img src="assets/icons/dpad-up.svg" width="20" alt="D-pad up"> / <img src="assets/icons/dpad-down.svg" width="20" alt="D-pad down"> | Shift up / down |
-| <img src="assets/icons/rstick.svg" width="20" alt="Right stick"> up / down | Shift up / down |
-| Rear touch, right / left | Shift up / down |
-| <img src="assets/icons/select.svg" width="20" alt="Select"> | Reset car to the track |
-| <img src="assets/icons/start.svg" width="20" alt="Start"> | Pause |
-
-These are the defaults. Options > Controller changes the driving controls; the changes are saved with the profile.
-
-Text fields open the Vita keyboard (or <img src="assets/icons/select.svg" width="20" alt="Select"> +
-<img src="assets/icons/triangle.svg" width="20" alt="Triangle">). To quit, use the PS button.
+Naming a profile opens an on-screen keyboard: D-pad or left stick to move, B to type, A to delete, X for upper or
+lower case, Y for a space, Start to confirm, Select to cancel.
 
 ## Settings
 
 ### In the game
 
-Options > Display has two settings added for the Vita. Both are saved with your profile, like every option you change
-there:
+**Options > Display > Configure Graphics Card** has the PC game's graphics options: Anti-Aliasing (Off, 2x, 4x),
+Details (low, medium, high), Customize Display Settings with a row per effect, and Default Settings.
 
-- **Configure Graphics Card > Anti-Aliasing**: Off (default), 2x or 4x. Smoother edges of the cars and the world,
-  at a GPU cost. It takes effect immediately. (With `widescreen=off` this row is the game's original Resolution.)
-- **Customize Display Settings > Motion Blur**: Off (default), On (the original full-screen blur) or Enhanced (a
-  speed blur that keeps the centre of the screen sharp).
+Each row of Customize Display Settings says what it costs most on a handheld:
+
+- **(CPU)**: more things to draw. On these devices the processor that hands the drawing to the GPU sets the frame
+  rate, so these rows matter most: Car Reflection Update Rate and Detail, Road Reflection Detail, Crowds.
+- **(GPU)**: more work per pixel: Car Headlight, Car Geometry Detail, Light Trails, Light Glow, Motion Blur,
+  Anti-Aliasing.
+- **(CPU+GPU)**: both: Car Shadow, World Detail, Particle System, Draw Distance.
+
+**Draw Distance** is added by the port, in place of Animated Texture. From 100% (the game's own distance) down to
+40%, small and medium objects such as props and signs disappear sooner, while buildings, the road and the skyline
+stay.
+
+The profile saves every display setting.
 
 ### Settings file
 
-The settings file is optional. Create a text file `ux0:data/NFSUG1VITA/nfsug1vita.cfg` (not `nfsug1vita.cfg.txt`) with one
-setting per line, for example:
-
-```
-menu_widescreen=off
-```
+`ports/nfsug1/nfsu.cfg` holds one `name=value` per line; a `#` in front turns a line off. A reinstall replaces the
+file, so keep a copy of your edits.
 
 | Setting | Values | What it does |
-|---------|--------|--------------|
-| `widescreen` | `on` (default), `off` | Full 16:9 picture, or the original 4:3 one |
-| `render_resolution` | `960x544` (default), `840x476`, `720x408`, `600x340` | Resolution the game draws at, scaled to the screen; lower is softer and lighter on the GPU |
-| `msaa` | `off`, `2x`, `4x` | Overrides the in-game Anti-Aliasing setting for every profile (leave it out to use the game's setting) |
-| `shader_precision` | `half` (default), `full` | Shader math precision; `full` is slower on the GPU and only for comparison |
-| `fit_4_3` | `stretch` (default), `pillarbox` | With `widescreen=off`: stretch the 4:3 picture, or keep it with black bars |
-| `menu_widescreen` | `on` (default), `off` | Menus laid out for the wide screen, or centred at 4:3 |
-| `hud_widescreen` | `on` (default), `off` | Race HUD at the screen edges, or centred at 4:3 |
-| `movies` | `stretch` (default), `fit` | Movies stretched to the wide screen, or kept at 4:3 with black bars |
-| `button_prompts` | `vita` (default), `pc` | Vita buttons on screen, or the original PC keys |
-| `rear_touch` | `on` (default), `off` | Gear shifting on the rear touch pad |
-| `car_reflection_interval` | `1` (default) to `6` | Higher values update the car reflections less often, for more speed |
+| --- | --- | --- |
+| `skip_intro` | `on` (shipped), `off` | Skips the PSA and the intro film; the EA logo still plays while the game loads |
+| `graphics_preset` | `low`, `medium`, `high`, `max` | The Details level new profiles start with. Medium draws about 40% less than the game's default and suits the R36S |
+| `frame_rate` | `30` (default), `60` | The frame rate the game aims for |
+| `render_scale` | `100` (default), `75`, `50` | Draws the game smaller and scales it up, which costs the GPU less |
+| `draw_distance` | `10` to `100` | The draw distance in percent, in place of the menu's setting |
+| `fit_4_3` | `pillarbox` (default), `stretch` | On a wide screen: keep the 4:3 picture's shape, or fill the screen |
+| `menu_widescreen`, `hud_widescreen` | `on` (default), `off` | Lay out the menus or the race HUD for a wide screen, or keep them centred at 4:3 |
+| `show_fps` | `off` (default), `on` | The frame rate meter from the start (Select + L1 toggles it) |
+| `button_prompts` | `handheld` (default), `pc` | The handheld's buttons on screen, or the PC game's keys |
+| `gles_static` | `off` (default), `on` | Keeps the track's fixed geometry in GPU memory: about 8% more frames on the R36S |
+| `gles_split` | `on` (default), `off` | A second core prepares each frame's drawing: about 10% more frames in a race |
+| `gles_early` | `on` (default), `off` | Sends textures to the GPU while the race loads, not in the frame that first shows them |
+| `timing_log`, `hitch_log` | `off` (default), `on` | Frame timings, or a line for each slow frame, in `nfsu.log` |
+
+The game also keeps a shader cache, `gles_programs.bin`, beside `nfsu.log`, so a race doesn't stop to compile a
+shader it has met before. Deleting the file starts it again.
+
+On devices with less than 256 MB of swap, the launcher turns on a 512 MB swap file (`ports/nfsug1/.swapfile`) and
+switches it off when the game exits.
+
+More settings, mostly for testing, are described in [portmaster/README.md](portmaster/README.md).
+
+## Performance
+
+On the R36S at medium details with `gles_static=on`, a race runs at about 36 fps on average, and its slowest frame
+takes about 58 ms.
+
+Most of a frame's cost is the OpenGL ES calls of its ~1,000 to 1,500 draws, so Details, Crowds, the reflection rows
+and Draw Distance are the settings that change the frame rate most. [docs/PERF_60FPS_PLAN.md](docs/PERF_60FPS_PLAN.md)
+has the measurements.
 
 ## Known issues
 
-- A few frames drop below 30 fps in busy moments of a race.
+- A few frames take longer than 33 ms in the busiest moments of a race.
+- With `frame_rate=30`, the R36S does not hold frames to an even 30 fps: the game runs as fast as it can, often
+  above 30 fps, so frame pacing is uneven.
 - No online or LAN play.
-- The European version 1.4 is supported but less tested than the US version; if something goes wrong, please open
-  an issue with `nfsug1vita.log`.
 
 ## Build
 
-Requirements: [Python 3](https://www.python.org/downloads/) and PowerShell (part of Windows). Everything else is
-downloaded on the first build: [VitaSDK](https://vitasdk.org) and [LLVM](https://llvm.org) into `.deps/`, CMake and
-Ninja with pip. To use your own VitaSDK or LLVM, set `VITASDK` or `NFSU_LLVM` (or put them in `tools/env.local.ps1`).
+You need Docker and Python 3, and your own `Speed.exe` 1.4 (the US exe): the recompiled code is generated from it,
+and no game code or data is in this repository.
 
-```powershell
-tools/build.ps1 -Game "<folder with Speed.exe>"   # -> build-release-clang/NFSUG1VITA.vpk
+```
+docker build -t nfsu-portmaster-armhf -f portmaster/Dockerfile.armhf portmaster
+python tools/recompiler/generate.py --binaries <folder with Speed.exe 1.4 US> --out src/nfsu/generated
+docker run --rm -v <repo>:/src -w /src nfsu-portmaster-armhf sh -c 'cmake -S . -B build-armhf -G Ninja -DCMAKE_TOOLCHAIN_FILE=cmake/armhf-linux.cmake && ninja -C build-armhf'
 ```
 
-- The recompiled code is generated from your own `Speed.exe`; no game code or data is in this repository.
-- Shaders ship prebuilt in `shaders/gxp/`.
-- The build options are described at the top of `tools/build.ps1`.
+The binary is `build-armhf/nfsu.armhf`. `portmaster/` holds the launcher, `port.json`, `gameinfo.xml` and the
+settings file of the package.
 
 | Path | Contents |
-|------|----------|
+| --- | --- |
 | `include/` | virtual x86 CPU, runtime, Win32 and platform headers |
 | `src/lib/` | runtime: guest memory, threads, Win32, C runtime, Direct3D 9 and D3DX |
-| `src/platform/` | Vita backend: GXM renderer, audio, input, sync, logging |
+| `src/platform/` | platform layer: OpenGL ES renderer (`gles/`), Linux threads, files and timing (`linux/`) |
+| `shaders/` | the Cg programs of the Vita port, which the GLSL ES shaders in `src/platform/gles/` were translated from |
 | `src/nfsu/` | entry point, native replacements of game functions |
-| `shaders/` | Cg shaders and compiled binaries |
-| `tools/` | recompiler and build scripts |
+| `tools/` | recompiler, glyph art and PC smoke tests (`tools/smoke/`, a 32-bit x86 build with `-DNFSU_X86_TEST=ON`) |
+| `portmaster/` | the PortMaster package |
+| `docs/` | porting and performance notes |
 
 ## Credits
 
+- [NDRWhun](https://github.com/NDRWhun): NFSUG1VITA, the recompilation this port is built from
 - [Grarak](https://github.com/Grarak): [psp2-tooling](https://github.com/Grarak/psp2-tooling) and
   [mh3-wii](https://github.com/Grarak/mh3-wii)
-- [GrapheneCt](https://github.com/GrapheneCt): CapUnlocker
+- The [PortMaster](https://portmaster.games) team
 - EA Black Box: *Need for Speed Underground*
 
 ## License
@@ -166,19 +189,9 @@ trademark of Electronic Arts. You must own the game.
 
 <!-- BADGES -->
 
-[build-shield]: https://img.shields.io/github/actions/workflow/status/NDRWhun/UG1VITA/build.yml?branch=main&label=build&style=for-the-badge&labelColor=1a1f3d&logo=githubactions&logoColor=white
-[build-url]: ../../actions/workflows/build.yml
-[downloads-shield]: https://img.shields.io/github/downloads/NDRWhun/UG1VITA/total?label=downloads&style=for-the-badge&labelColor=1a1f3d&color=b44dff&logo=github&logoColor=white
-[downloads-url]: ../../releases
-[issues-shield]: https://img.shields.io/github/issues/NDRWhun/UG1VITA?label=issues&style=for-the-badge&labelColor=1a1f3d&color=2f7bff&logo=github&logoColor=white
-[issues-url]: ../../issues
-[commit-shield]: https://img.shields.io/github/last-commit/NDRWhun/UG1VITA?label=updated&style=for-the-badge&labelColor=1a1f3d&color=ff3b5c
-[commit-url]: ../../commits/main
-[platform-shield]: https://img.shields.io/badge/PS%20Vita-homebrew-2f7bff?style=for-the-badge&labelColor=1a1f3d&logo=playstation&logoColor=white
-[platform-url]: https://vitasdk.org
-[resolution-shield]: https://img.shields.io/badge/960x544-16%3A9-b44dff?style=for-the-badge&labelColor=1a1f3d
-[resolution-url]: #settings
-[renderer-shield]: https://img.shields.io/badge/renderer-sceGxm-ff3b5c?style=for-the-badge&labelColor=1a1f3d
+[platform-shield]: https://img.shields.io/badge/PortMaster-armhf-2f7bff?style=for-the-badge&labelColor=1a1f3d
+[platform-url]: https://portmaster.games
+[renderer-shield]: https://img.shields.io/badge/renderer-OpenGL%20ES-b44dff?style=for-the-badge&labelColor=1a1f3d
 [renderer-url]: #build
 [license-shield]: https://img.shields.io/badge/license-MIT-ff3b5c?style=for-the-badge&labelColor=1a1f3d
 [license-url]: LICENSE

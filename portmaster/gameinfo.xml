@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<gameList>
+  <game>
+    <path>./NFSUG1.sh</path>
+    <name>Need for Speed: Underground</name>
+    <desc>Street racing and car tuning: Underground mode, Quick Race, circuits, sprints, drags and drifts. A recompilation of the PC game's code; needs your own PC game, patched to version 1.4.</desc>
+    <releasedate>20031117T000000</releasedate>
+    <developer>EA Black Box</developer>
+    <publisher>Electronic Arts</publisher>
+    <genre>Racing</genre>
+    <image>./nfsug1/screenshot.jpg</image>
+  </game>
+</gameList>

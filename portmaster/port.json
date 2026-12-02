@@ -1,0 +1,29 @@
+{
+  "version": 4,
+  "name": "nfsug1.zip",
+  "items": [
+    "NFSUG1.sh",
+    "nfsug1"
+  ],
+  "items_opt": [],
+  "attr": {
+    "title": "Need for Speed: Underground",
+    "porter": ["manuelpllull"],
+    "desc": "Street racing and car tuning in a recompilation of the PC game's own code, adapted from NDRWhun's PS Vita port: Underground mode, Quick Race, circuits, sprints, drags and drifts, at the screen's own aspect ratio.",
+    "desc_md": null,
+    "inst": "Copy your installed PC game, patched to version 1.4 (US or European; the copy-protected exe EA's patch installs works too), into ports/nfsug1/gamedata/.",
+    "inst_md": null,
+    "genres": [
+      "racing"
+    ],
+    "image": null,
+    "rtr": false,
+    "exp": false,
+    "runtime": [],
+    "reqs": [],
+    "arch": [
+      "armhf"
+    ],
+    "min_glibc": "2.27"
+  }
+}
