@@ -16,24 +16,24 @@ set(NFSU_D3D9_SOURCES
   src/lib/winapi/d3dx9.cpp
 )
 
+# Platform layer: the Linux implementations of include/platform (PortMaster: SDL2, GLES).
 set(NFSU_PLATFORM_SOURCES
   ${NFSU_RENDER_SOURCES}
   src/platform/config.cpp
-  src/platform/cores.cpp
-  src/platform/filesystem.cpp
   src/platform/jobs.cpp
-  src/platform/ime.cpp
-  src/platform/log.cpp
-  src/platform/memfuncs.cpp
   src/platform/perf.cpp
-  src/platform/time.cpp
   src/platform/sha256.cpp
-  src/platform/sync.cpp
   src/platform/msgqueue.cpp
   src/platform/mmx_selftest.cpp
   src/platform/fpu_selftest.cpp
-  src/platform/gxm/gxm_device.cpp
-  src/platform/gxm/gxm_render.cpp
+  src/platform/linux/cores.cpp
+  src/platform/linux/filesystem.cpp
+  src/platform/linux/ime.cpp
+  src/platform/linux/log.cpp
+  src/platform/linux/time.cpp
+  src/platform/linux/sync.cpp
+  src/platform/gles/gles_device.cpp
+  src/platform/gles/gles_shaders.cpp
 )
 
 set(NFSU_LIB_SOURCES

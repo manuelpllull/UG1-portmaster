@@ -38,6 +38,11 @@ struct Division
 // remainder. vcvt saturates where the estimate rounds up to 2^32.
 inline Division divideWide(x86::reg32 hi, x86::reg32 lo, x86::reg32 d)
 {
+#if !defined(__arm__)
+    // Off ARM (the x86 test build): the 64-bit division itself.
+    const x86::reg64 dividend = (x86::reg64(hi) << 32) | lo;
+    return {x86::reg32(dividend / d), x86::reg32(dividend % d)};
+#else
     const double estimate = (double(hi) * 0x1p32 + double(lo)) / double(d);
     float bits;
     asm("vcvt.u32.f64 %0, %P1" : "=t"(bits) : "w"(estimate));
@@ -56,6 +61,7 @@ inline Division divideWide(x86::reg32 hi, x86::reg32 lo, x86::reg32 d)
         r -= d;
     }
     return {q, x86::reg32(r)};
+#endif
 }
 
 // A zero divisor or a quotient that does not fit (#DE on x86): the 64-bit libgcc division, out of line so the

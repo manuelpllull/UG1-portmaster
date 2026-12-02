@@ -1,8 +1,10 @@
 #include <platform/perf.h>
 #include <platform/log.h>
-#include <psp2/kernel/processmgr.h>
-#include <psp2/kernel/threadmgr.h>
-#include <psp2/power.h>
+#include <platform/time.h>
+#include <pthread.h>
+#include <sched.h>
+#include <sys/resource.h>
+#include <ctime>
 #include <algorithm>
 #include <atomic>
 #include <cstdarg>
@@ -18,6 +20,40 @@ int g_nextBlock = BlockOther;
 
 namespace
 {
+
+// CPU time of threads, in microseconds: the Vita's thread run clocks, a thread CPU-time clock on Linux.
+typedef clockid_t ThreadHandle;
+
+ThreadHandle currentThread()
+{
+    clockid_t clock = CLOCK_THREAD_CPUTIME_ID;
+    pthread_getcpuclockid(pthread_self(), &clock);
+    return clock;
+}
+
+bool threadCpuUs(ThreadHandle thread, uint64_t* us)
+{
+    timespec t;
+    if (clock_gettime(thread, &t) != 0)
+        return false;
+    *us = uint64_t(t.tv_sec) * 1000000u + uint64_t(t.tv_nsec) / 1000u;
+    return true;
+}
+
+// Current frequency of a CPU core in MHz from cpufreq, 0 if unknown.
+int cpuMHz(int core)
+{
+    char path[96];
+    snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/cpufreq/scaling_cur_freq", core);
+    FILE* file = fopen(path, "r");
+    if (!file)
+        return 0;
+    int khz = 0;
+    if (fscanf(file, "%d", &khz) != 1)
+        khz = 0;
+    fclose(file);
+    return khz / 1000;
+}
 
 std::atomic<uint32_t> s_counts[CountCount];
 std::atomic<uint32_t> s_blockedTotal{0};
@@ -168,7 +204,7 @@ TimerStats s_timers[TimerCount];
 struct Tracked
 {
     std::atomic<const char*> name;
-    SceUID thread;
+    ThreadHandle thread;
     uint64_t lastClocks;    // updated by the log
 };
 const int TrackedCount = 12;
@@ -229,11 +265,9 @@ void logBlocking(uint32_t elapsed, uint32_t frames)
     {
         Tracked& thread = s_tracked[i];
         const char* name = thread.name.load(std::memory_order_acquire);
-        SceKernelThreadInfo info;
-        info.size = sizeof(info);
-        if (!name || sceKernelGetThreadInfo(thread.thread, &info) < 0)
+        uint64_t clocks = 0;
+        if (!name || !threadCpuUs(thread.thread, &clocks))
             continue;
-        const uint64_t clocks = info.runClocks;
         line.append(" %s %.1f", name, msPerFrame(uint32_t(clocks - thread.lastClocks), frames));
         thread.lastClocks = clocks;
     }
@@ -361,11 +395,9 @@ void init(bool enabled, bool hitchLog)
     g_hitch = hitchLog;
     g_timed = enabled || hitchLog;
     s_intervalStart = now();
-    logInfo("perf: timing log %s (timing_log), main thread priority %d affinity 0x%x, clocks arm %d bus %d gpu %d xbar %d MHz",
-            enabled ? "on" : "off", sceKernelGetThreadCurrentPriority(),
-            sceKernelGetThreadCpuAffinityMask(sceKernelGetThreadId()),
-            scePowerGetArmClockFrequency(), scePowerGetBusClockFrequency(),
-            scePowerGetGpuClockFrequency(), scePowerGetGpuXbarClockFrequency());
+    logInfo("perf: timing log %s (timing_log), main thread nice %d on cpu %d, clocks cpu0 %d cpu1 %d cpu2 %d cpu3 %d MHz",
+            enabled ? "on" : "off", getpriority(PRIO_PROCESS, 0), sched_getcpu(), cpuMHz(0), cpuMHz(1), cpuMHz(2),
+            cpuMHz(3));
     // A profiler maps sampled PCs to the ELF with this (load address minus the symbol's ELF address).
     if (enabled)
         logInfo("perf: pf::perf::init at %p", reinterpret_cast<void*>(&init));
@@ -374,7 +406,7 @@ void init(bool enabled, bool hitchLog)
 uint32_t now()
 {
     count(CountClock);
-    return sceKernelGetProcessTimeLow();
+    return clockUsLow();
 }
 
 void countSlow(Count counter)
@@ -493,10 +525,9 @@ void trackThread(const char* name)
     if (index >= TrackedCount)
         return;
     Tracked& thread = s_tracked[index];
-    thread.thread = sceKernelGetThreadId();
-    SceKernelThreadInfo info;
-    info.size = sizeof(info);
-    thread.lastClocks = sceKernelGetThreadInfo(thread.thread, &info) < 0 ? 0 : info.runClocks;
+    thread.thread = currentThread();
+    uint64_t clocks = 0;
+    thread.lastClocks = threadCpuUs(thread.thread, &clocks) ? clocks : 0;
     thread.name.store(name, std::memory_order_release);
 }
 
@@ -613,9 +644,10 @@ bool frameObserved()
     return s_frameObserver.load(std::memory_order_relaxed) != nullptr;
 }
 
-void framePresented(uint32_t frameIndex, uint32_t renderUs, uint32_t queueUs, uint32_t drawCalls, uint32_t triangles)
+void framePresented(uint32_t frameIndex, uint32_t renderUs, uint32_t queueUs, uint32_t drawCalls, uint32_t triangles,
+                    uint32_t at)
 {
-    const uint32_t time = now();
+    const uint32_t time = at ? at : now();
     if (g_hitch)
         hitchPresent(frameIndex, time, renderUs, queueUs);
     if (!g_enabled)

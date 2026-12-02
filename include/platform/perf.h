@@ -159,6 +159,10 @@ enum RenderPart
     RenderListStealsWon,    // of them, finished before the worker (count)
     RenderUploadWait,       // waiting for texture writes the frame reads
     RenderScenes,           // scene submission (begin, lists or draws, end)
+    RenderSwap,             // GLES: the buffer swap (vblank and driver waits), or with gles_present_queue the wait
+                            // for a free display image
+    RenderEarly,            // GLES: gles_early uploads and gles_spread_deletes deletes between frames (before this
+                            // present)
     RenderSceneCount,
     RenderDrawCount,
     RenderPartCount
@@ -283,8 +287,10 @@ void uploadCache(uint32_t bytes, uint32_t levels);
 // Render thread, after each game frame it queued, with the timing or hitch log on or a frame observer set: frame is
 // the render::Frame index (0 for a layer present), renderUs and queueUs its render thread and display queue times
 // (measured when timed()). Calls the observer, queues a slow present for the hitch log and, with the timing log on,
-// logs one line about every 5 s.
-void framePresented(uint32_t frame, uint32_t renderUs, uint32_t queueUs, uint32_t drawCalls, uint32_t triangles);
+// logs one line about every 5 s. at: the time the image reached the display (now() clock) when the caller knows it
+// (GLES gles_present_queue: a presenter thread shows the images later); 0 for now().
+void framePresented(uint32_t frame, uint32_t renderUs, uint32_t queueUs, uint32_t drawCalls, uint32_t triangles,
+                    uint32_t at = 0);
 // True when a frame observer is set.
 bool frameObserved();
 // Called on the render thread after each log line with the interval length in microseconds.

@@ -2,7 +2,6 @@
 /build*/
 *.velf
 *.self
-*.vpk
 *.elf
 *.gxp
 !/shaders/gxp/*.gxp
@@ -13,7 +12,6 @@ param.sfo
 
 # Original game binaries and data are never tracked
 /binaries/
-/vita-data/
 *.exe
 *.dll
 *.EXE
@@ -55,11 +53,7 @@ __pycache__/
 # Agent worktrees
 .claude/
 
-# Game folder remembered by tools/build.ps1
-/build-game-dir.txt
 
 # Python packages fetched by tools/recompiler/bootstrap.py
 /.pydeps/
 
-# VitaSDK and LLVM fetched by tools/deps.py
-/.deps/

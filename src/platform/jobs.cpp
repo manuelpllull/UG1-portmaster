@@ -2,7 +2,7 @@
 #include <platform/cores.h>
 #include <platform/log.h>
 #include <platform/sync.h>
-#include <psp2/kernel/processmgr.h>
+#include <platform/time.h>
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
@@ -55,16 +55,25 @@ bool s_started = false;
 LwMutex* s_taskLock = nullptr;
 std::deque<std::pair<Task, void*>> s_tasks;    // guarded by s_taskLock
 
+// The VFP status and control register (0 and no effect off ARM: the x86 test build).
 inline uint32_t readFpscr()
 {
+#if defined(__arm__)
     uint32_t value;
     __asm__ volatile("vmrs %0, fpscr" : "=r"(value));
     return value;
+#else
+    return 0;
+#endif
 }
 
 inline void writeFpscr(uint32_t value)
 {
+#if defined(__arm__)
     __asm__ volatile("vmsr fpscr, %0" : : "r"(value) : "memory");
+#else
+    static_cast<void>(value);
+#endif
 }
 
 void claim(Phase& phase, int thread)
@@ -167,10 +176,10 @@ void start()
 void join()
 {
     s_current.store(nullptr, std::memory_order_seq_cst);
-    const uint32_t start = sceKernelGetProcessTimeLow();
+    const uint32_t start = pf::clockUsLow();
     for (uint32_t spin = 1; s_busy.load(std::memory_order_acquire) != 0; ++spin)
     {
-        if ((spin & JoinClockMask) != 0 || sceKernelGetProcessTimeLow() - start < JoinSpinUs)
+        if ((spin & JoinClockMask) != 0 || pf::clockUsLow() - start < JoinSpinUs)
             continue;
         s_waiter.store(1, std::memory_order_seq_cst);
         // Waits for the post unless no worker is busy and the flag is taken back here.

@@ -384,6 +384,10 @@ struct DrawCall
     uint32_t        count;              // indices or vertices
     uint32_t        vertexCount;        // vertices the indices reach (min index 0)
     uint16_t        viewport;           // index into Frame::viewports
+    // World programs whose uWvp is the product world x view-projection (the layer's resolver): float offset into
+    // Frame::constants of the two matrices (32 floats, row-major as uWvp), else NoConstants. The device can then
+    // draw world-space vertices with the view-projection alone (world_batch).
+    uint32_t        world;
 };
 
 // A render target: a target texture (a cube face) or the back buffer (null), and a depth surface or none.

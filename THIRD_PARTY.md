@@ -1,6 +1,6 @@
 # Third-party code and licensing
 
-NFSUG1VITA's own code is licensed under the MIT License ([LICENSE](LICENSE)). The parts below come from other
+The port's own code is licensed under the MIT License ([LICENSE](LICENSE)). The parts below come from other
 projects and keep their own terms.
 
 ## pefile
@@ -13,11 +13,6 @@ version 2018.8.8), MIT License. The license text is in `tools/recompiler/disasm/
 The recompiler disassembles with Capstone (BSD 3-Clause License), version pinned in
 `tools/recompiler/requirements.txt`. It is not part of the repository: pip or `tools/recompiler/bootstrap.py`
 installs it into `.pydeps/`.
-
-## LLVM compiler-rt
-
-The optional profile-guided build links compiler-rt's profile runtime (Apache License 2.0 with LLVM Exceptions). It
-is not part of the repository: `cmake/pgo-runtime.cmake` downloads it for the compiler's version.
 
 ## Need for Speed Underground
 

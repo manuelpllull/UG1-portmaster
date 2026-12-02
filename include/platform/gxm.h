@@ -11,11 +11,13 @@ namespace pf { namespace gxm {
 
 enum
 {
-    DisplayWidth    = 960,
-    DisplayHeight   = 544,
     MaxWindowWidth  = 1024,     // largest game window
     MaxWindowHeight = 768
 };
+
+// The display's size: the Vita's screen, or on Linux the screen's (set by Device::init; 640x480 before).
+uint32_t displayWidth();
+uint32_t displayHeight();
 
 struct Rect
 {
@@ -40,6 +42,8 @@ public:
 
     // Everything shown from now on is colour^(1/gamma).
     void setGamma(float gamma);
+    // The frame rate meter in the top left corner (Select + L1, setting show_fps): shown or hidden. Any thread.
+    void toggleFps();
     // Display rectangle a width x height window is shown in: the whole display for 960x544 or with the setting
     // fit_4_3=stretch (default), else the largest centred rectangle of the window's aspect (fit_4_3=pillarbox: 4:3
     // windows are pillarboxed).

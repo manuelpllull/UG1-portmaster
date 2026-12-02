@@ -2,13 +2,16 @@
 #define PLATFORM_SYNC_H_
 
 #include <cstdint>
-#include <psp2/types.h>
+#include <pthread.h>
+#include <atomic>
 
 namespace pf
 {
 
+class CondVar;
+
 // Unlock passes a contended mutex to a waiter: the first one (FIFO), or with priorityOrder the one with the highest
-// thread priority.
+// thread priority. On Linux a ticket lock gives the same FIFO hand-over (priorityOrder is not kept there).
 class Mutex
 {
 public:
@@ -18,12 +21,19 @@ public:
     void lock();
     void unlock();
     bool tryLock();
-    SceUID handle() const { return m_id; }
 
 private:
+    friend class CondVar;
     Mutex(const Mutex&) = delete;
     Mutex& operator=(const Mutex&) = delete;
-    SceUID m_id;
+    // Under m_guard: tickets are taken from m_next and served in order; m_owner (a thread id, 0 when free) holds it
+    // m_count times.
+    pthread_mutex_t m_guard;
+    pthread_cond_t  m_turn;
+    uint32_t m_next = 0, m_serving = 0;
+    int      m_owner = 0;
+    uint32_t m_count = 0;
+    bool     m_recursive;
     char   m_name[32]; // kept for error messages
 };
 
@@ -42,7 +52,7 @@ public:
 private:
     LwMutex(const LwMutex&) = delete;
     LwMutex& operator=(const LwMutex&) = delete;
-    alignas(8) int64_t m_work[4];   // SceKernelLwMutexWork
+    pthread_mutex_t m_mutex;        // no FIFO hand-over on Linux
     char   m_name[32];              // kept for error messages
 };
 
@@ -77,7 +87,9 @@ public:
 private:
     CondVar(const CondVar&) = delete;
     CondVar& operator=(const CondVar&) = delete;
-    SceUID m_id;
+    bool waitUntil(const struct timespec* deadline);
+    Mutex&         m_mutex;
+    pthread_cond_t m_cond;     // waited on with m_mutex.m_guard
 };
 
 // Timeouts are cut to about 35 minutes; wait errors other than a timeout are fatal.
@@ -96,7 +108,10 @@ public:
 private:
     Semaphore(const Semaphore&) = delete;
     Semaphore& operator=(const Semaphore&) = delete;
-    SceUID m_id;
+    bool waitUntil(const struct timespec* deadline);
+    pthread_mutex_t m_mutex;
+    pthread_cond_t  m_cond;
+    int m_count, m_max;
 };
 
 class Thread
@@ -139,9 +154,17 @@ public:
 private:
     Thread(const Thread&) = delete;
     Thread& operator=(const Thread&) = delete;
-    static int trampoline(SceSize argumentSize, void* argument);
+    // On Linux the Cpu bits keep naming the Vita's cores, run on Linux cores (k + 1) mod 4 (core 0 is left to the
+    // system; fewer than 4 cores: no affinity), priorities become nice values (lower than
+    // normal needs the right to raise priority; refused, the thread keeps normal priority), and both are applied
+    // by the thread itself as it starts.
+    static void* trampoline(void* argument);
 
-    SceUID  m_id;
+    pthread_t m_thread;
+    std::atomic<int> m_tid{0};
+    int      m_priority, m_cpuMask, m_status = 0;
+    uint32_t m_stackSize;
+    char     m_name[16];
     Entry   m_entry;
     void*   m_argument;
     bool    m_started;

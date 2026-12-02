@@ -8,6 +8,20 @@
 // whose low 64 bits hold the MMX value. An x86 host has them natively; on ARM they are implemented on NEON Q registers.
 #if defined(__SSE2__)
 #include <emmintrin.h>
+#if !defined(__x86_64__)
+// 32-bit x86 (the test build) has no 64-bit general registers: the low quadword goes through memory.
+static inline int64_t _mm_cvtsi128_si64(__m128i a)
+{
+    int64_t value;
+    _mm_storel_epi64(reinterpret_cast<__m128i*>(&value), a);
+    return value;
+}
+
+static inline __m128i _mm_cvtsi64_si128(int64_t a)
+{
+    return _mm_loadl_epi64(reinterpret_cast<const __m128i*>(&a));
+}
+#endif
 #else
 #include <arm_neon.h>
 typedef uint8x16_t __m128i;

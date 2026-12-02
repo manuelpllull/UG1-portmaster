@@ -23,7 +23,7 @@ const char* const Known[] =
 {
     // Player settings.
     "widescreen", "render_resolution", "hud_widescreen", "menu_widescreen", "movies", "button_prompts", "fit_4_3",
-    "frame_rate", "car_reflection_interval", "rear_touch",
+    "frame_rate", "car_reflection_interval", "rear_touch", "skip_intro", "render_scale", "show_fps",
     // Cores, logs and the benchmark.
     "use_core3", "core3_tasks", "timing_log", "timing_phases", "hitch_log", "console_log",
     "benchmark", "benchmark_exit", "benchmark_seconds", "benchmark_laps", "benchmark_opponents", "benchmark_track",
@@ -32,7 +32,7 @@ const char* const Known[] =
     "benchmark_player_physics",
     // Renderer.
     "alpha_draw_order", "skip_unused_alpha_test", "matrices_on_render_thread", "texture_cache_mb", "texture_async",
-    "gxm_precomputed", "gxm_lists", "gxm_core2", "gxm_program_list", "cull_swap", "debug_frame_dump", "gpu_scene_log",
+    "gxm_precomputed", "gxm_lists", "gxm_core2", "gxm_program_list", "cull_swap", "gles_vbo", "gles_ubo", "gles_pipeline", "world_batch_test", "gles_split", "gles_static", "gles_early", "gles_early_min_free_mb", "gles_spread_deletes", "gles_present_queue", "graphics_preset", "draw_distance", "world_batch", "world_batch_mb", "gles_draw_analysis", "debug_frame_dump", "gpu_scene_log",
     "particle_precision", "msaa", "shader_precision",
     // Native versions of guest code and their shadow compares.
     "bank_native", "shadow_bank", "coll_native", "shadow_coll", "cull_native", "cull_parallel", "shadow_cull",
