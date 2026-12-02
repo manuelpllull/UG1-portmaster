@@ -1,5 +1,7 @@
 #include "bankcode.h"
 #include "bench.h"
+#include "display.h"
+#include "embedded.h"
 #include "phases.h"
 #include "prompts.h"
 #include "region.h"
@@ -10,12 +12,10 @@
 #include <lib/registry.h>
 #include <platform/config.h>
 #include <platform/cores.h>
+#include <platform/filesystem.h>
 #include <platform/gxm.h>
 #include <platform/log.h>
 #include <platform/perf.h>
-#ifdef NFSU_PGO_GENERATE
-#include <platform/pgo.h>
-#endif
 #include <platform/sha256.h>
 #include <fpu.h>
 #include <mmx.h>
@@ -23,31 +23,41 @@
 #include <nfsu_layout.h>
 #include <winapi/d3d9_native.h>
 #include <winapi/kernel32.h>
-#include <psp2/ctrl.h>
-#include <psp2/power.h>
-#include <psp2/kernel/processmgr.h>
+#include <SDL.h>
+#include <cstdlib>
+#include <unistd.h>
+#include <csignal>
+#include <cstdio>
+#include <execinfo.h>
+#include <sys/prctl.h>
+#include <dlfcn.h>
+#include <ucontext.h>
+#include <strings.h>
 #include <sys/stat.h>
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <string>
 #include <vector>
 
-// Process parameters picked up by the VitaSDK runtime.
-extern "C" {
-int          _newlib_heap_size_user      = 64 * 1024 * 1024;
-unsigned int sceUserMainThreadStackSize  = 4 * 1024 * 1024;
-}
-
-// The data folder is the game folder and the guest's C:\ drive: Speed.exe and the game's data folders lie in it
-// beside nfsug1vita.cfg, nfsug1vita.log and registry.txt.
-static std::string s_dataDirectory = "ux0:data/NFSUG1VITA";
+// Linux: the data folder is $NFSU_DATA (the launcher's gamedata), else ./gamedata. The settings file is
+// $NFSU_CONFIG, else nfsu.cfg in the data folder; the log, registry.txt and the program list lie beside it.
+static std::string s_dataDirectory = "gamedata";
+static std::string s_configPath;
 static const char* const s_exeName = "Speed.exe";
 
 static std::string dataPath(const char* name)
 {
     return s_dataDirectory + "/" + name;
+}
+
+// The executable in the data folder. A Linux card keeps the case of names, and installs differ (Speed.exe from the
+// disc's installer, speed.exe elsewhere): any case is found there.
+static std::string exePath()
+{
+    return dataPath(pf::resolveCase(s_dataDirectory + "/", "speed.exe").c_str());
 }
 
 // Guest view of the executable and its folder.
@@ -59,8 +69,8 @@ static const char* s_commandLine = "\"C:\\Speed.exe\"";
 // (imageSections); the log names it.
 static bool loadExecutable(std::vector<uint8_t>& image)
 {
-    const std::string exePath = dataPath(s_exeName);
-    const char* const exeFile = exePath.c_str();
+    const std::string path = exePath();
+    const char* const exeFile = path.c_str();
     FILE* file = fopen(exeFile, "rb");
     if (!file)
     {
@@ -97,20 +107,23 @@ static uint32_t imageWord(const std::vector<uint8_t>& image, size_t offset, size
 // table. Only the sections of the generated layout are taken, each clipped to its size there; each also gets an
 // entry without data that covers its whole size (the arena is zeroed, so the rest of a section reads as zero).
 // Sections with a SHA-256 in the layout (all but code) must match it, or the executable must be one of another
-// region whose .rdata and .data are then converted into region.
+// region whose .rdata and .data are then converted into region. Without report a mismatch is not logged (the
+// caller tries embeddedFallback next).
 static bool imageSections(const std::vector<uint8_t>& image, nfsu::region::Converted& region,
-                          std::vector<win32::Section>& sections)
+                          std::vector<win32::Section>& sections, bool report = true)
 {
     const size_t pe = imageWord(image, 0x3c, 4);
     if (imageWord(image, 0, 2) != 0x5a4d || imageWord(image, pe, 4) != 0x4550)
     {
-        pf::logError("%s is not a Windows executable", s_exeName);
+        if (report)
+            pf::logError("%s is not a Windows executable", s_exeName);
         return false;
     }
     const uint32_t imageBase = imageWord(image, pe + 24 + 28, 4);
     if (imageBase != nfsu::layout::imageBase)
     {
-        pf::logError("%s: image base 0x%08x, expected 0x%08x", s_exeName, imageBase, nfsu::layout::imageBase);
+        if (report)
+            pf::logError("%s: image base 0x%08x, expected 0x%08x", s_exeName, imageBase, nfsu::layout::imageBase);
         return false;
     }
     const size_t count = imageWord(image, pe + 6, 2);
@@ -132,7 +145,8 @@ static bool imageSections(const std::vector<uint8_t>& image, nfsu::region::Conve
             entry += 40;
         if (entry >= table + count * 40)
         {
-            pf::logError("%s has no section at 0x%08x (%s): not version 1.4", s_exeName, s.address, s.name);
+            if (report)
+                pf::logError("%s has no section at 0x%08x (%s): not version 1.4", s_exeName, s.address, s.name);
             return false;
         }
         rawOffsets[i] = imageWord(image, entry + 20, 4);
@@ -155,16 +169,19 @@ static bool imageSections(const std::vector<uint8_t>& image, nfsu::region::Conve
             dataIndex = i;
         }
     }
-    const bool converted = !same && *rdata && *data
+    // A region embeddedFallback converted already.
+    const bool given = !region.rdata.empty() && !region.data.empty();
+    const bool converted = given || (!same && *rdata && *data
         && nfsu::region::convert(targetRdata, targetData, rdata, data, image.data() + rawOffsets[rdataIndex],
-                                 image.data() + rawOffsets[dataIndex], region);
+                                 image.data() + rawOffsets[dataIndex], region));
     if (!same && !converted)
     {
-        pf::logError("%s: a version 1.4 build that is not supported (supported: the US build and the regions in "
-                     "region.cpp)", s_exeName);
+        if (report)
+            pf::logError("%s: a version 1.4 build that is not supported (supported: the US build and the regions in "
+                         "region.cpp)", s_exeName);
         return false;
     }
-    if (converted)
+    if (converted && !given)
         pf::logInfo("%s: %s version 1.4, its data converted", s_exeName, region.name);
     sections.push_back(win32::Section{ image.data(), nfsu::layout::imageBase,
                                        x86::reg32(std::min<size_t>(nfsu::layout::headerSize, image.size())) });
@@ -189,6 +206,79 @@ static bool imageSections(const std::vector<uint8_t>& image, nfsu::region::Conve
     return true;
 }
 
+// The raw data of the executable's section at guest address, from its section table; nullptr without that section.
+static const uint8_t* sectionData(const std::vector<uint8_t>& image, x86::reg32 address, size_t& rawSize)
+{
+    const size_t pe = imageWord(image, 0x3c, 4);
+    if (imageWord(image, 0, 2) != 0x5a4d || imageWord(image, pe, 4) != 0x4550
+        || imageWord(image, pe + 24 + 28, 4) != nfsu::layout::imageBase)
+        return nullptr;
+    const size_t count = imageWord(image, pe + 6, 2);
+    const size_t table = pe + 24 + imageWord(image, pe + 20, 2);
+    for (size_t entry = table; entry < table + count * 40; entry += 40)
+    {
+        if (imageWord(image, entry + 12, 4) != address - nfsu::layout::imageBase)
+            continue;
+        const size_t offset = imageWord(image, entry + 20, 4);
+        rawSize = imageWord(image, entry + 16, 4);
+        if (offset > image.size())
+            return nullptr;
+        rawSize = std::min(rawSize, image.size() - offset);
+        return image.data() + offset;
+    }
+    return nullptr;
+}
+
+// A version 1.4 executable whose data imageSections cannot use: the copy-protected one of an unmodified install,
+// US or European. The protection encrypts its code and .data, so neither is read. It runs from the embedded copy of
+// the executable the code was generated from (NFSU_EMBED_EXE, embedded.h), which replaces image. Its .rdata stays
+// readable apart from the imports and identifies the build (region::convertProtected): the US build uses the
+// embedded sections as they are; a European one keeps its own .rdata, converted into region, and the embedded
+// .data, which is what the European .data converts to. An executable of another version matches about 12% and is
+// refused.
+static bool embeddedFallback(std::vector<uint8_t>& image, nfsu::region::Converted& region)
+{
+    uint32_t embeddedSize = 0;
+    const uint8_t* const embedded = nfsu::image::exe(embeddedSize);
+    const nfsu::layout::ImageSection* rdata = nullptr;
+    const nfsu::layout::ImageSection* data = nullptr;
+    for (const nfsu::layout::ImageSection& s : nfsu::layout::sections)
+    {
+        if (!strcmp(s.name, ".rdata"))
+            rdata = &s;
+        else if (!strcmp(s.name, ".data"))
+            data = &s;
+    }
+    if (!embedded || !rdata || !data || size_t(rdata->fileOffset) + rdata->rawSize > embeddedSize
+        || size_t(data->fileOffset) + data->rawSize > embeddedSize)
+    {
+        pf::logError("%s: its data cannot be read, and this build has no embedded executable to run it with "
+                     "(NFSU_EMBED_EXE)", s_exeName);
+        return false;
+    }
+    size_t rawSize = 0;
+    const uint8_t* const own = sectionData(image, rdata->address, rawSize);
+    if (!own)
+    {
+        pf::logError("%s has no section at 0x%08x (.rdata): not version 1.4", s_exeName, rdata->address);
+        return false;
+    }
+    double share = 0;
+    const char* error = nullptr;
+    const char* const build = nfsu::region::convertProtected(own, rawSize, embedded + rdata->fileOffset,
+                                                             embedded + data->fileOffset, region, share, error);
+    if (!build)
+    {
+        pf::logError("%s: .rdata %.1f%% the same as version 1.4's: %s", s_exeName, 100.0 * share, error);
+        return false;
+    }
+    pf::logInfo("%s: %s version 1.4 (.rdata %.1f%% the same) whose code and data cannot be read (a copy-protected "
+                "executable); the embedded executable is used in its place%s", s_exeName, build, 100.0 * share,
+                region.rdata.empty() ? "" : ", with this executable's .rdata");
+    image.assign(embedded, embedded + embeddedSize);
+    return true;
+}
+
 // Bindings of the Vita pad, presented as the EMS PS2 adapter (src/lib/controls.cpp). Per button index, then per hat
 // direction (down, up, left, right) of each of the 4 hats the game reads. Race: R accelerates, L brakes, Cross is
 // nitrous, Square the handbrake, Triangle the camera, Circle looks back, d-pad up/down and the rear touch halves
@@ -198,7 +288,11 @@ static bool imageSections(const std::vector<uint8_t>& image, nfsu::region::Conve
 // Hat 1 (the right stick) orbits the front end's car camera in menus (29-32: orbit up, down, left, right; stick left
 // sends orbit right, which turns the view left) at a speed that follows the stick (setOrbitSpeed); in races stick up
 // shifts up (7) and stick down shifts down (8).
-static const x86::reg32 s_raceActions[16] = { 10, 9, 6, 5, 8, 7, 2, 1, 14, 12, 0, 0, 7, 4, 8, 3 };
+// PortMaster handhelds (controls.cpp readPad: face buttons by position, L1 / R1 the Vita's L / R, L2 / R2 its rear
+// touch halves), as the other PortMaster ports of these games: the bottom button (Cross) accelerates, the left one
+// (Square) brakes, the right one (Circle) is nitrous, the top one (Triangle) the camera, R1 the handbrake, L1 looks
+// back, L2 / R2 and d-pad down / up shift. Menus as on the Vita.
+static const x86::reg32 s_raceActions[16] = { 10, 6, 1, 2, 8, 7, 9, 5, 14, 12, 0, 0, 7, 4, 8, 3 };
 static const x86::reg32 s_menuActions[16] = { 0, 23, 20, 26, 0, 0, 27, 28, 0, 25, 0, 0, 16, 19, 17, 18 };
 static const x86::reg32 s_raceHat[4] = { 0, 0, 3, 4 };
 static const x86::reg32 s_raceRightHat[4] = { 8, 7, 0, 0 };
@@ -573,8 +667,45 @@ static void setOrbitSpeed(bool menu, float x, float y, int* rightPov)
         win32::g_guestBase[OrbitValues + OrbitConfigSize * i] = values[i];
 }
 
+// skip_intro=on: the movies of the boot flow (the THX logo, the PSA, the EA bumper, the intro) are skipped the way
+// the player would, with Start: while one of them is the movie last opened and no front end package is up, Start is
+// tapped every other poll. Off by default.
+static std::atomic<bool> s_introMovie{false};
+
+static void movieOpened(const std::string& path)
+{
+    const size_t slash = path.find_last_of('/');
+    const std::string name = path.substr(slash == std::string::npos ? 0 : slash + 1);
+    if (name.size() < 4 || strcasecmp(name.c_str() + name.size() - 4, ".mad") != 0)
+        return;
+    static const char* const Intro[] = { "THX_logo.mad", "PSA.mad", "na_boot.mad", "e3_title.mad", "logo_ger.mad",
+                                         "logo_spa.mad", "NASCAR.mad" };
+    bool intro = false;
+    for (const char* n : Intro)
+        intro = intro || strcasecmp(name.c_str(), n) == 0;
+    s_introMovie.store(intro);
+    pf::logInfo("movie: %s%s", name.c_str(), intro ? " (intro, skipped: skip_intro=on)" : "");
+}
+
+static void skipIntro(x86::reg32* buttons)
+{
+    static const bool on = pf::Config::getBool("skip_intro", false);
+    if (!on || !s_introMovie.load())
+        return;
+    // A front end package on screen: the boot flow is over.
+    if (win32::g_guestBase[0x0072CDD0])
+    {
+        s_introMovie.store(false);
+        return;
+    }
+    static uint32_t s_polls = 0;
+    if (++s_polls & 1)
+        *buttons |= x86::reg32(1) << 9;     // Start (controls.cpp)
+}
+
 static void padPollHook(x86::reg32* buttons, int* pov, int* rightPov, float rightX, float rightY)
 {
+    skipIntro(buttons);
     pollTextField();
     nfsu::bench::poll();
     nfsu::prompts::poll();
@@ -614,21 +745,111 @@ static void padPollHook(x86::reg32* buttons, int* pov, int* rightPov, float righ
         nfsu::prompts::menuTriangle();
 }
 
+// A file beside the settings file.
+static std::string configPath(const char* name)
+{
+    const size_t slash = s_configPath.find_last_of('/');
+    return (slash == std::string::npos ? std::string() : s_configPath.substr(0, slash + 1)) + name;
+}
+
+#ifdef __linux__
+// A crash prints the signal, the faulting address, the thread and the return addresses to stderr (the launcher's
+// log.txt); addr2line on the unstripped binary names them.
+static void crashed(int sig, siginfo_t* info, void* context)
+{
+    char text[320];
+    char name[32] = {};
+    prctl(PR_GET_NAME, name, 0, 0, 0);
+    // The faulting instruction and its caller (link register on ARM; the top of the stack's words on x86), relative
+    // to the binary's load address (the first line of the trace below).
+    const ucontext_t* uc = static_cast<const ucontext_t*>(context);
+    uintptr_t pc = 0, caller = 0, sp = 0;
+#if defined(__arm__)
+    pc = uc->uc_mcontext.arm_pc;
+    caller = uc->uc_mcontext.arm_lr;
+    sp = uc->uc_mcontext.arm_sp;
+#elif defined(__i386__)
+    pc = uc->uc_mcontext.gregs[REG_EIP];
+    sp = uc->uc_mcontext.gregs[REG_ESP];
+#elif defined(__x86_64__)
+    pc = uc->uc_mcontext.gregs[REG_RIP];
+    sp = uc->uc_mcontext.gregs[REG_RSP];
+#elif defined(__aarch64__)
+    pc = uc->uc_mcontext.pc;
+    caller = uc->uc_mcontext.regs[30];
+    sp = uc->uc_mcontext.sp;
+#endif
+    Dl_info self = {};
+    dladdr(reinterpret_cast<void*>(&crashed), &self);
+    const uintptr_t base = uintptr_t(self.dli_fbase);
+    int n = snprintf(text, sizeof(text),
+                     "crash: signal %d at address %p in thread %s: pc %p (binary +0x%lx), caller %p (+0x%lx), "
+                     "binary loaded at %p\n", sig, info ? info->si_addr : nullptr, name, reinterpret_cast<void*>(pc),
+                     static_cast<unsigned long>(pc - base), reinterpret_cast<void*>(caller),
+                     static_cast<unsigned long>(caller - base), reinterpret_cast<void*>(base));
+    if (n > 0)
+        (void)!write(2, text, size_t(n));
+    // The library the faulting instruction is in, and the symbol before it.
+    Dl_info where = {};
+    if (pc && dladdr(reinterpret_cast<void*>(pc), &where) && where.dli_fname)
+    {
+        n = snprintf(text, sizeof(text), "crash: pc in %s +0x%lx (%s +0x%lx)\n", where.dli_fname,
+                     static_cast<unsigned long>(pc - uintptr_t(where.dli_fbase)),
+                     where.dli_sname ? where.dli_sname : "?",
+                     static_cast<unsigned long>(where.dli_saddr ? pc - uintptr_t(where.dli_saddr) : 0));
+        if (n > 0)
+            (void)!write(2, text, size_t(n));
+    }
+    // Stack words that point into the binary: candidate return addresses (no unwind tables through a signal frame).
+    const uintptr_t* stack = reinterpret_cast<const uintptr_t*>(sp);
+    for (int i = 0, found = 0; sp && i < 512 && found < 24; ++i)
+    {
+        const uintptr_t w = stack[i];
+        if (w > base && w - base < 0x4000000)
+        {
+            n = snprintf(text, sizeof(text), "crash: stack +0x%lx\n", static_cast<unsigned long>(w - base));
+            if (n > 0)
+                (void)!write(2, text, size_t(n));
+            ++found;
+        }
+    }
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
+
+static void installCrashHandler()
+{
+    struct sigaction action = {};
+    action.sa_sigaction = crashed;
+    action.sa_flags = SA_SIGINFO | SA_ONSTACK;
+    sigemptyset(&action.sa_mask);
+    for (int sig : { SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT })
+        sigaction(sig, &action, nullptr);
+}
+#endif
+
 int main(int, char**)
 {
-    scePowerSetBusClockFrequency(222);
-    scePowerSetGpuClockFrequency(222);
-    scePowerSetGpuXbarClockFrequency(166);
-
-    mkdir("ux0:data", 0777);
-    mkdir(s_dataDirectory.c_str(), 0777);
-    pf::logInit(dataPath("nfsug1vita.log").c_str());
-    pf::logInfo("NFSUG1VITA %s starting", NFSU_VERSION);
-    pf::logInfo("clocks: arm %d MHz, bus %d MHz, gpu %d MHz, xbar %d MHz", scePowerGetArmClockFrequency(),
-                scePowerGetBusClockFrequency(), scePowerGetGpuClockFrequency(), scePowerGetGpuXbarClockFrequency());
+#ifdef __linux__
+    installCrashHandler();
+#endif
+    if (const char* data = getenv("NFSU_DATA"))
+        s_dataDirectory = data;
+    while (s_dataDirectory.size() > 1 && s_dataDirectory.back() == '/')
+        s_dataDirectory.pop_back();
+    const char* config = getenv("NFSU_CONFIG");
+    s_configPath = config && *config ? config : dataPath("nfsu.cfg");
+    pf::logInit(configPath("nfsu.log").c_str());
+    pf::logInfo("NFSU PortMaster %s starting, data %s, settings %s", NFSU_VERSION, s_dataDirectory.c_str(),
+                s_configPath.c_str());
+    if (SDL_Init(SDL_INIT_EVENTS) != 0)
+        pf::fatal("SDL: %s", SDL_GetError());
+    const std::string settings = s_configPath;
+    const std::string registryPath = configPath("registry.txt");
+    const std::string programList = configPath("gles_programs.bin");
     x86::mmxSelfTest();
     x86::fpuSelfTest();
-    pf::Config::load(dataPath("nfsug1vita.cfg").c_str());
+    pf::Config::load(settings.c_str());
     pf::logSetConsole(pf::Config::getBool("console_log", false));
     pf::cores::init();
     // benchmark=on logs its summary without the timing log; benchmark_timing_log=on adds the timing log to a
@@ -636,24 +857,31 @@ int main(int, char**)
     pf::perf::init(pf::Config::getBool("timing_log", false)
                    || (pf::Config::getBool("benchmark", false) && pf::Config::getBool("benchmark_timing_log", false)),
                    pf::Config::getBool("hitch_log", false));
-#ifdef NFSU_PGO_GENERATE
-    pf::pgo::start(dataPath(pf::pgo::FileName).c_str());
-#endif
-    sceCtrlSetSamplingMode(SCE_CTRL_MODE_ANALOG);
 
     std::vector<uint8_t> image;
     nfsu::region::Converted region;
     std::vector<win32::Section> sections;
-    if (!loadExecutable(image) || !imageSections(image, region, sections))
-        pf::fatal("the game executable is missing or not version 1.4 (see the log)");
+    // With an embedded executable, a file whose data does not match is tried with it (embeddedFallback), which then
+    // logs the reason a file is refused.
+    uint32_t embeddedSize = 0;
+    const bool embedded = nfsu::image::exe(embeddedSize) != nullptr;
+    if (!loadExecutable(image))
+        pf::fatal("the game executable is missing (see the log)");
+    if (!imageSections(image, region, sections, !embedded))
+    {
+        region = nfsu::region::Converted();
+        sections.clear();
+        if (!embedded || !embeddedFallback(image, region) || !imageSections(image, region, sections))
+            pf::fatal("the game executable is not version 1.4 (see the log)");
+    }
     if (!pf::gxm::Device::get().init())
         pf::fatal("graphics initialisation failed");
     if (pf::Config::getBool("gxm_program_list", true))
-        pf::gxm::Device::get().usePrograms(dataPath("gxm_programs.bin").c_str());
+        pf::gxm::Device::get().usePrograms(programList.c_str());
 
     win32::File::setDataDirectory((s_dataDirectory + "/").c_str());
     win32::File::setCdDirectory((s_dataDirectory + "/").c_str());
-    win32::registry::load(dataPath("registry.txt").c_str());
+    win32::registry::load(registryPath.c_str());
     win32::kernel32::setModulePath(s_guestExePath);
     win32::kernel32::setResourceSection(nfsu::layout::imageBase, nfsu::layout::resourceSection);
     nfsu::bankcode::install();
@@ -665,23 +893,21 @@ int main(int, char**)
         setPadBindings();
         win32::MemMap::addReport(reportPools);
         setEnvmapSchedule();
+        nfsu::display::init();
         nfsu::prompts::configure();
         nfsu::bench::configure(app);
         nfsu::phases::configure();
         win32::Gamepad::setPollHook(padPollHook);
+        win32::File::setOpenHook(movieOpened);
         if (!win32::File::setCurrentDirectory(s_guestGameFolder))
             pf::fatal("%s (the game folder) is missing", s_guestGameFolder);
         app.execute();
         // The deferred device calls finish before the application goes.
         win32::d3d9::bridge::drain();
     }
-    pf::logInfo("NFSUG1VITA exiting");
-#ifdef NFSU_PGO_GENERATE
-    pf::pgo::stop();
-    pf::pgo::write();
-#endif
+    pf::logInfo("exiting");
     pf::gxm::Device::get().shutdown();
     pf::logShutdown();
-    sceKernelExitProcess(0);
+    SDL_Quit();
     return 0;
 }

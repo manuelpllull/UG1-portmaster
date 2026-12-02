@@ -21,8 +21,10 @@
 #include <winapi/d3d9_native.h>
 
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <strings.h>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -62,6 +64,8 @@ const reg32 OnLabel = 0x0000063C;            // ON: "On"
 const reg32 OffLabel = 0x0000CCFA;           // OFF: "Off"
 // ecx = package name, eax = object name hash, cdecl text: sets the text of a string object of the package.
 const reg32 SetStringText = 0x004F6720;
+// edx = level 0..3: the Details preset (every display setting, PERFORMANCE [0x736334] = the level), then the limits.
+const reg32 DetailsPreset = 0x00410ED0;
 
 // Texts in the languages 0..6 (Latin-1, as the language tables); English for the others.
 const int LanguageCount = 7;
@@ -69,8 +73,44 @@ const char* const EnhancedTexts[LanguageCount] = {
     "Enhanced", "Am\xe9lior\xe9", "Verbessert", "Migliorato", "Mejorado", "Verbeterd", "F\xf6rb\xe4ttrad",
 };
 const char* const AntiAliasingTexts[LanguageCount] = {
-    "Anti-Aliasing", "Anticr\xe9nelage", "Kantengl\xe4ttung", "Antialiasing", "Antialiasing", "Anti-aliasing",
-    "Kantutj\xe4mning",
+    "Anti-Aliasing (GPU)", "Anticr\xe9nelage (GPU)", "Kantengl\xe4ttung (GPU)", "Antialiasing (GPU)",
+    "Antialiasing (GPU)", "Anti-aliasing (GPU)", "Kantutj\xe4mning (GPU)",
+};
+
+// Draw Distance: kept in the FOG setting's slot (read by no game code; its limit raised to the levels), shown and
+// changed in the Animated Texture row (the game's Fog row is hidden by its package), whose own setting
+// (ANIMATEDTEXTURE [0x700EA4]) the row then leaves as the Details preset made it.
+const reg32 Fog = 0x00700E94, FogLimit = 0x00701060;
+const reg32 DrawDistanceRow = 0xD9869C6C;   // name hash of anim_texture_option
+const reg32 DrawDistanceLabel = 0xB2EA1084; // PC_ANIMATED_TEXTURE: "Animated Texture"
+const int DrawDistanceLevels = 6;
+const int DrawDistancePercent[DrawDistanceLevels + 1] = { 100, 100, 85, 70, 60, 50, 40 };
+const char* const DrawDistanceTexts[LanguageCount] = {
+    "Draw Distance", "Distance d'affichage", "Sichtweite", "Distanza visiva", "Distancia de visi\xf3n",
+    "Zichtafstand", "Siktavst\xe5nd",
+};
+
+// What each row of Customize Display Settings costs most on the handhelds, after its title: draws are CPU time on the
+// render thread (the limit there), pixels and vertices GPU time. Labels PC_* of the language tables.
+struct RowTag
+{
+    reg32 label;
+    const char* tag;
+};
+const RowTag RowTags[] = {
+    { 0x0437D138, " (CPU)" },       // Car Reflection Update Rate: the car's cube faces drawn per frame
+    { 0x09D0F46A, " (CPU)" },       // Car Reflection Detail: the world drawn into them
+    { 0x86B2BBAC, " (CPU+GPU)" },   // Car Shadow
+    { 0x02001350, " (GPU)" },       // Car Headlight: the headlight projected on the world, per pixel
+    { 0xBA412484, " (GPU)" },       // Car Geometry Detail: the cars' polygons
+    { 0x6B324A43, " (CPU)" },       // Crowds
+    { 0xBFDA47B6, " (CPU+GPU)" },   // World Detail: the scenery's models
+    { 0xFD884A24, " (CPU)" },       // Road Reflection Detail: the road reflection's draws
+    { 0x4226AC17, " (GPU)" },       // Light Trails
+    { 0x419E8B61, " (GPU)" },       // Light Glow
+    { 0xEC91DCE9, " (CPU+GPU)" },   // Particle System
+    { 0x42C1869B, " (GPU)" },       // Motion Blur: full screen passes
+    { DrawDistanceLabel, " (CPU+GPU)" },    // Draw Distance (in the Animated Texture row): fewer objects to draw
 };
 
 win32::MemMap* s_textMemory = nullptr;
@@ -116,11 +156,68 @@ reg32 guestText(const char* text)
     return s_texts.back().second;
 }
 
+// Guest memory for the row titles with their tags (made again when the language table is loaded again).
+win32::MemMap* s_labelMemory = nullptr;
+reg32 s_labelStart = 0, s_labelEnd = 0, s_labelLimit = 0;
+
+// The language table's entry of a label (its string pointer's address), or 0.
+reg32 languageEntry(reg32 label);
+
+// Each tagged row title's string in the language table: its text and tag (Draw Distance for the Fog row), once per
+// table loaded.
+void applyRowTags()
+{
+    if (!s_labelMemory)
+    {
+        s_labelMemory = new win32::MemMap(16384, win32::MemMap::High);
+        s_labelStart = s_labelEnd = s_labelMemory->getBlockStart();
+        s_labelLimit = s_labelStart + 16384;
+    }
+    const reg32 language = rc::ld32(Language);
+    for (const RowTag& t : RowTags)
+    {
+        const reg32 entry = languageEntry(t.label);
+        if (!entry)
+            continue;
+        const reg32 text = rc::ld32(entry);
+        if (text >= s_labelStart && text < s_labelLimit)
+            continue;
+        if (!win32::MemMap::isGuestRange(text, 1))
+            continue;
+        std::string title = t.label == DrawDistanceLabel
+                          ? std::string(DrawDistanceTexts[language < reg32(LanguageCount) ? language : 0])
+                          : std::string(reinterpret_cast<const char*>(win32::g_guestBase + text));
+        title += t.tag;
+        if (s_labelEnd + title.size() + 1 > s_labelLimit)
+            return;
+        memcpy(win32::g_guestBase + s_labelEnd, title.c_str(), title.size() + 1);
+        rc::st32(entry, s_labelEnd);
+        s_labelEnd += reg32(title.size() + 1);
+    }
+}
+
 // The text of the game's language.
 reg32 languageText(const char* const* texts)
 {
     const reg32 language = rc::ld32(Language);
     return guestText(texts[language < reg32(LanguageCount) ? language : 0]);
+}
+
+reg32 languageEntry(reg32 label)
+{
+    const reg32 table = rc::ld32(StringTable), count = rc::ld32(StringCount);
+    if (!table || !count || count > 100000 || !win32::MemMap::isGuestRange(table, count * 8))
+        return 0;
+    reg32 lo = 0, hi = count;
+    while (lo < hi)
+    {
+        const reg32 mid = (lo + hi) / 2;
+        if (rc::ld32(table + mid * 8) < label)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    return lo < count && rc::ld32(table + lo * 8) == label ? table + lo * 8 + 4 : 0;
 }
 
 // The string of a label in the loaded language table, or 0.
@@ -175,6 +272,31 @@ void showMotionBlur(win32::WinApplication* app, x86::CPU& cpu, reg32 screen)
     snprintf(name, sizeof(name), "on_option_%02u", unsigned(entry / 2 + 1));
     if (setText(app, cpu, screen, name, text))
         s_enhancedShown = enhanced;
+}
+
+// The Draw Distance level of a FOG value: 1..6 (0 and anything above 6 read as the levels at the ends).
+int drawDistanceLevel(reg32 value)
+{
+    const x86::sreg32 v = x86::sreg32(value);
+    return v < 1 ? 1 : v > DrawDistanceLevels ? DrawDistanceLevels : int(v);
+}
+
+// The Draw Distance row: its on and off strings (the game shows one, by the row's value) read the level's percentage.
+void showDrawDistance(win32::WinApplication* app, x86::CPU& cpu, reg32 screen)
+{
+    const reg32 entry = findEntry(screen, DrawDistanceRow);
+    if (entry >= Entries)
+        return;
+    static char texts[DrawDistanceLevels + 1][8];
+    const int level = drawDistanceLevel(rc::ld32(Fog));
+    snprintf(texts[level], sizeof(texts[level]), "%d%%", DrawDistancePercent[level]);
+    const reg32 text = guestText(texts[level]);
+    char name[24];
+    snprintf(name, sizeof(name), "on_option_%02u", unsigned(entry / 2 + 1));
+    if (!setText(app, cpu, screen, name, text))
+        return;
+    snprintf(name, sizeof(name), "off_option_%02u", unsigned(entry / 2 + 1));
+    setText(app, cpu, screen, name, text);
 }
 
 // Samples of an Anti-Aliasing value: 1 (off), 2 or 4.
@@ -233,8 +355,28 @@ void showAntiAliasing(win32::WinApplication* app, x86::CPU& cpu, reg32 screen)
 
 }
 
+double drawDistanceScale()
+{
+    // cfg draw_distance=NN (percent, 10..100) in place of the setting (benchmarks run without a profile).
+    static const int s_cfg = pf::Config::getInt("draw_distance", 0);
+    if (s_cfg >= 10 && s_cfg <= 100)
+        return s_cfg / 100.0;
+    return DrawDistancePercent[drawDistanceLevel(rc::ld32(Fog))] / 100.0;
+}
+
+void init()
+{
+    rc::st32(FogLimit, DrawDistanceLevels);
+}
+
 void frame(win32::WinApplication* app, x86::CPU& cpu)
 {
+    // The row titles' tags, checked twice a second (the language table can be loaded again).
+    static uint32_t s_tagFrames = 0;
+    if (s_tagFrames++ % 30 == 0)
+        applyRowTags();
+    if (rc::ld32(FogLimit) != reg32(DrawDistanceLevels))
+        rc::st32(FogLimit, DrawDistanceLevels);
     if (rc::ld32(MotionBlur) != 0 && rc::ld32(MotionBlurTargets) == 0)
     {
         const reg32 eax = cpu.eax, ebx = cpu.ebx, ecx = cpu.ecx, edx = cpu.edx, esi = cpu.esi, edi = cpu.edi,
@@ -277,6 +419,13 @@ void sub_416a10(win32::WinApplication*, x86::CPU& cpu)
             value = value > display::Enhanced ? 1 : value;
             value = left ? (value + 2) % 3 : (value + 1) % 3;
         }
+        else if (row == display::DrawDistanceRow)
+        {
+            // Draw Distance: the right arrow farther (a lower level), the left one nearer; no wrap. The setting changes
+            // at once (the row's own value, the Animated Texture setting, stays).
+            const int level = display::drawDistanceLevel(rc::ld32(display::Fog));
+            rc::st32(display::Fog, reg32(left ? std::min(level + 1, display::DrawDistanceLevels) : std::max(level - 1, 1)));
+        }
         else
         {
             value ^= 1;
@@ -294,9 +443,38 @@ void sub_410a00(win32::WinApplication* app, x86::CPU& cpu)
     sub_410a00_guest(app, cpu);
     if (cpu.terminate)
         return;
+    // cfg graphics_preset=low|medium|high|max: the game's Details preset (guest 0x410ED0, edx = level 0..3; the
+    // Details slider shows level + 1 bars, so low is 0, medium 1, high 2; max is the level the game picks for a fast
+    // PC, shown as high, with motion blur and light streaks) in place of the one the game picked from the CPU speed.
+    static const int s_preset = [] {
+        const char* text = pf::Config::getString("graphics_preset", nullptr);
+        if (!text)
+            return -1;
+        static const char* const Names[] = { "low", "medium", "high", "max" };
+        for (int i = 0; i < 4; ++i)
+            if (strcasecmp(text, Names[i]) == 0)
+            {
+                pf::logInfo("display: graphics_preset=%s (Details level %d) in place of the game's default", Names[i], i);
+                return i;
+            }
+        pf::logError("config graphics_preset=%s is not one of low/medium/high/max, the game's default is used", text);
+        return -1;
+    }();
+    if (s_preset >= 0)
+    {
+        const reg32 eax = cpu.eax, ebx = cpu.ebx, ecx = cpu.ecx, edx = cpu.edx, esi = cpu.esi, edi = cpu.edi,
+                    ebp = cpu.ebp, esp = cpu.esp;
+        cpu.edx = reg32(s_preset);
+        ::native::callGuest(app, cpu, display::DetailsPreset);
+        if (cpu.terminate)
+            return;
+        cpu.eax = eax, cpu.ebx = ebx, cpu.ecx = ecx, cpu.edx = edx, cpu.esi = esi, cpu.edi = edi, cpu.ebp = ebp;
+        cpu.esp = esp;
+    }
     rc::st32(display::MotionBlur, 0);
     rc::st32(display::AntiAliasing, 0);
 }
+
 
 // Shows each row's value (screen in ebx), then the Motion Blur row's Enhanced (showMotionBlur).
 void sub_4169b0(win32::WinApplication* app, x86::CPU& cpu)
@@ -306,6 +484,9 @@ void sub_4169b0(win32::WinApplication* app, x86::CPU& cpu)
     if (cpu.terminate)
         return;
     display::showMotionBlur(app, cpu, screen);
+    if (cpu.terminate)
+        return;
+    display::showDrawDistance(app, cpu, screen);
 }
 
 // Shows the Resolution row's value (screen in ebx). As the Anti-Aliasing row the guest shows Res_01 (the index reads

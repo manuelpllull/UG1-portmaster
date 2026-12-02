@@ -14,6 +14,7 @@
 // and the flags the guest stores at calls are reproduced too.
 
 #include "cull.h"
+#include "display.h"
 #include "phases.h"
 #include "retstate.h"
 
@@ -23,6 +24,8 @@
 #include <platform/perf.h>
 
 #include <algorithm>
+#include <atomic>
+#include <cstdlib>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -226,6 +229,7 @@ struct Pass
 {
     double half, zero, four, two, scale;
     reg32 detail;
+    double drawScale = 1.0;     // Draw Distance (display.h): 1 is the game's
 };
 
 // Projected size of a sphere at pos for a view (guest 0x445e10); 0 behind the view.
@@ -385,6 +389,25 @@ bool drawScenery(const Pass& p, Arena& out, X87& x87, reg32 section, reg32 info,
     }
     if (!model)
         return true;
+    if (p.drawScale < 1.0)
+    {
+        // Draw Distance: the object goes once its size on screen times the scale is below its last level of detail's
+        // threshold (where the game drops it), so at that fraction of its usual distance; nearer levels stay. Small
+        // and medium objects (props, signs) go sooner. Buildings, the road and the skyline stay large on screen and
+        // remain: in this game nearly all scenery is within 500 units or a large piece reaching the camera, so a cut by
+        // distance alone removes the road or saves nothing (tried: docs/PERF_60FPS_PLAN.md).
+        sreg32 last = 1;
+        if (mode & 0x800)
+            last = ld16s(desc + 0x20);
+        else if (mode & 0x1000)
+            last = ld16s(desc + 0x22);
+        else
+            for (reg32 k = 0; k < 4; ++k)
+                if (rc::ld32(desc + 0x24 + 4 * k))
+                    last = ld16s(desc + 0x18 + 2 * k);
+        if (double(size) * p.drawScale < double(std::max<sreg32>(last, 2)))
+            return true;
+    }
     if (out.candidates.size() == out.candidates.capacity())
         return false;
     Candidate c = { instance, model + state, -1 };
@@ -894,6 +917,7 @@ bool cullNative(x86::CPU& cpu, Writer& w, Counts& counts)
     // Phase A: the sections of every view.
     c.pass = Pass{ld(HalfConstant), ld(ZeroConstant), ld(FourConstant), ld(TwoConstant), ld(ScaleConstant),
                   rc::ld32(DetailLevel)};
+    c.pass.drawScale = display::drawDistanceScale();
     c.overlay.clear();
     c.items.clear();
     c.views.resize(size_t(std::max(viewCount, 0)));

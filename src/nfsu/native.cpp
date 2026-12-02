@@ -4,6 +4,7 @@
 #include "cull.h"
 #include "movie_yuv.h"
 #include "phases.h"
+#include "prompts.h"
 #include "retstate.h"
 #include "sceneshadow.h"
 
@@ -1192,20 +1193,29 @@ void sub_413270(win32::WinApplication* app, x86::CPU& cpu)
 namespace
 {
 
-// render_resolution: the back buffer size with widescreen=on. Every size has the display's 960:544 aspect.
+// The back buffer size with widescreen=on. Vita: render_resolution, every size of the display's 960:544 aspect.
 struct RenderSize
 {
     uint32_t width, height;
 };
-const char* const RenderSizeNames[] = { "960x544", "840x476", "720x408", "600x340" };
-const RenderSize RenderSizes[] = { { 960, 544 }, { 840, 476 }, { 720, 408 }, { 600, 340 } };
-
+// Linux: the display's size, with its aspect kept between 4:3 and 2.4:1 (wider displays get bars at the sides,
+// narrower ones at the top and bottom; the device shows the back buffer in its aspect, never stretched).
+// render_scale (100, 75, 50) scales it down.
 RenderSize renderSize()
 {
-    const int count = int(sizeof(RenderSizes) / sizeof(RenderSizes[0]));
-    const int choice = pf::Config::getChoice("render_resolution", RenderSizeNames, count, 0);
-    pf::logInfo("screen: render_resolution=%s", RenderSizeNames[choice]);
-    return RenderSizes[choice];
+    uint32_t w = pf::gxm::displayWidth(), h = pf::gxm::displayHeight();
+    if (w * 3 < h * 4)
+        h = w * 3 / 4;
+    else if (w * 5 > h * 12)
+        w = h * 12 / 5;
+    static const char* const Scales[] = { "100", "75", "50" };
+    static const uint32_t Percent[] = { 100, 75, 50 };
+    const int choice = pf::Config::getChoice("render_scale", Scales, 3, 0);
+    w = std::max<uint32_t>(320, w * Percent[choice] / 100) & ~1u;
+    h = std::max<uint32_t>(240, h * Percent[choice] / 100) & ~1u;
+    pf::logInfo("screen: display %ux%u, back buffer %ux%u (render_scale=%s)", unsigned(pf::gxm::displayWidth()),
+                unsigned(pf::gxm::displayHeight()), unsigned(w), unsigned(h), Scales[choice]);
+    return RenderSize{ w, h };
 }
 
 }
@@ -1256,8 +1266,81 @@ static const char* guestText(x86::reg32 address, char* out, size_t size)
     return out;
 }
 
+// The menu bar (PC_menubar.fng) with the handheld prompts (prompts::quitHidden): its items sit in slots MenubarSlot
+// apart in two rows, the upper one at y 434..455 and the lower one at 456..480; Quit is the lower row's first slot
+// and is hidden, which left a hole at the bottom left. The items of the later slots slide one slot left: those of the
+// lower row always, those of the upper row when its first slot is empty (no Back on the screen). Items parked off the
+// screen (hidden ones below y 480) stay as they are.
+static const float MenubarSlot = 133.0f, MenubarFirstSlotEnd = 135.0f;
+static bool s_menubarSlide = false, s_menubarUpperFree = false;
+static float s_objectShift = 0.0f;     // x shift of the object drawObject draws next, in the 640x480 space
+
+static int menubarRow(const Box& box)
+{
+    if (box.x.empty())
+        return 0;
+    if (box.y0 >= 425.0f && box.y1 <= 455.9f)
+        return 1;
+    if (box.y0 >= 455.9f && box.y1 <= 482.0f)
+        return 2;
+    return 0;
+}
+
+// Menu bar flush: whether the upper row's first slot is empty, from the objects drawn this frame.
+static void menubarScan(x86::reg32 render)
+{
+    s_renders.clear();
+    const x86::reg32 renders = render + 0x10;
+    x86::reg32 node = rc::ld32(renders);
+    for (int n = 0; node != renders && node != 0 && n < 65536; node = rc::ld32(node), ++n)
+        s_renders.emplace_back(rc::ld32(node + 8), node);
+    std::sort(s_renders.begin(), s_renders.end());
+    s_menubarUpperFree = true;
+    const x86::reg32 RenderLists = 0x746118;
+    for (x86::reg32 list = RenderLists; list < RenderLists + 256 * 8 && s_menubarUpperFree; list += 8)
+    {
+        x86::reg32 entry = rc::ld32(list);
+        for (int n = 0; entry != list && entry != 0 && n < 65536; entry = rc::ld32(entry), ++n)
+        {
+            const x86::reg32 object = rc::ld32(entry + 8);
+            const auto found = std::lower_bound(s_renders.begin(), s_renders.end(),
+                                                std::make_pair(object, x86::reg32(0)));
+            if (found == s_renders.end() || found->first != object)
+                continue;
+            const Box box = renderBox(found->second);
+            if (menubarRow(box) == 1 && 0.5f * (box.x.x0 + box.x.x1) < MenubarFirstSlotEnd)
+            {
+                s_menubarUpperFree = false;
+                break;
+            }
+        }
+    }
+}
+
+// The shift of a menu bar object: one slot left for the later slots of the lower row, and of the upper row when its
+// first slot is empty.
+static float menubarShift(x86::reg32 renderObject)
+{
+    const Box box = renderBox(renderObject);
+    const int row = menubarRow(box);
+    if (!row || 0.5f * (box.x.x0 + box.x.x1) < MenubarFirstSlotEnd)
+        return 0.0f;
+    return row == 2 || s_menubarUpperFree ? MenubarSlot : 0.0f;
+}
+
 static void drawObject(win32::WinApplication* app, x86::CPU& cpu)
 {
+    const float shift = s_objectShift;
+    s_objectShift = 0.0f;
+    if (shift != 0.0f)
+    {
+        // Moved left in the 640x480 space by the mapping in force (clip x = x * scale - offset).
+        const float offset = rc::ldf32(HudOffset);
+        rc::stf32(HudOffset, offset + shift * rc::ldf32(HudScale));
+        drawObject(app, cpu);
+        rc::stf32(HudOffset, offset);
+        return;
+    }
     if (win32::d3d9::bridge::dumpingFrame())
     {
         const x86::reg32 renderObject = argument(cpu, 0), object = rc::ld32(renderObject + 8);
@@ -1406,12 +1489,16 @@ void sub_4f5730(win32::WinApplication* app, x86::CPU& cpu)
     s_anchorFlush = hud && (anchoring() || (menuWidescreen() && isChyron(package)));
     s_menuFlush = !hud && menuWidescreen();
     s_menuCentredFlush = !hud && s_hudWidth < 1.0 && !s_menuFlush;
+    static const char* const menubar[] = {"PC_menubar.fng"};
+    s_menubarSlide = !hud && prompts::quitHidden() && packageNamed(package, menubar);
+    if (s_menubarSlide)
+        menubarScan(rc::ld32(cpu.ecx + 0xc));
     if (s_anchorFlush)
         placeElements(rc::ld32(cpu.ecx + 0xc));
     else if (s_menuFlush)
         placeMenuElements(rc::ld32(cpu.ecx + 0xc), package);
     sub_4f5730_guest(app, cpu);
-    s_anchorFlush = s_menuFlush = s_menuCentredFlush = false;
+    s_anchorFlush = s_menuFlush = s_menuCentredFlush = s_menubarSlide = false;
 }
 
 // Draws the polygons of an FE render object (FERenderObject in the argument, its FEObject at +8) through the 2D
@@ -1438,7 +1525,9 @@ void sub_514b90(win32::WinApplication* app, x86::CPU& cpu)
         return;
     }
     const MenuElement* art = s_menuFlush ? findMenuElement(rc::ld32(renderObject + 8)) : nullptr;
+    s_objectShift = s_menubarSlide ? menubarShift(renderObject) : 0.0f;
     placeAndDraw(app, cpu);
+    s_objectShift = 0.0f;
     if (movie && !cpu.terminate)
         drawMovieBars(app, cpu, renderObject);
     if (art && art->art && !cpu.terminate)

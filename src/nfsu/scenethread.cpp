@@ -213,16 +213,25 @@ void readPools()
     }
 }
 
+// The VFP status and control register (0 and no effect off ARM: the x86 test build).
 inline uint32_t readFpscr()
 {
+#if defined(__arm__)
     uint32_t value;
     __asm__ volatile("vmrs %0, fpscr" : "=r"(value));
     return value;
+#else
+    return 0;
+#endif
 }
 
 inline void writeFpscr(uint32_t value)
 {
+#if defined(__arm__)
     __asm__ volatile("vmsr fpscr, %0" : : "r"(value) : "memory");
+#else
+    static_cast<void>(value);
+#endif
 }
 
 int entry(void*)

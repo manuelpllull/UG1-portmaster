@@ -52,7 +52,7 @@ enum Cause
     CauseHitchLog,
     // Render thread parts.
     CauseResolve, CauseRenderPlan, CausePrograms, CauseListRecord, CauseListWait, CauseRenderUploadWait,
-    CauseScenes, CauseRenderThreadRest, CauseDisplayQueue,
+    CauseScenes, CauseSwap, CauseEarly, CauseRenderThreadRest, CauseDisplayQueue,
     CauseCount,
     CauseUnclear = CauseCount,  // no cause over MinExcessUs
     CauseNoRecord,              // no game frame record: a layer present, or the record is gone
@@ -69,8 +69,8 @@ const char* const CauseNames[CauseSlots] = {
     "file_wait", "cs_wait", "object_wait", "sleep", "frame_slot", "preempted", "released_other",
     "d3d_queue", "upload_wait", "read_back", "guest_blocks", "jdlz", "texture_create", "skin", "gpu_growth",
     "hitch_log",
-    "resolve", "render_plan", "programs", "list_record", "list_wait", "render_upload_wait", "scenes",
-    "render_thread_rest", "display_queue",
+    "resolve", "render_plan", "programs", "list_record", "list_wait", "render_upload_wait", "scenes", "swap",
+    "early", "render_thread_rest", "display_queue",
     "unclear", "no_game_record",
 };
 static_assert(sizeof(CauseNames) / sizeof(CauseNames[0]) == CauseSlots, "a name per cause");
@@ -263,9 +263,11 @@ void renderCauses(uint32_t render, uint32_t queue, const uint32_t* parts, float*
     v[CauseListWait] = float(listWait);
     v[CauseRenderUploadWait] = float(uploadWait);
     v[CauseScenes] = float(parts[perf::RenderScenes]);
+    v[CauseSwap] = float(parts[perf::RenderSwap]);
+    v[CauseEarly] = float(parts[perf::RenderEarly]);    // between frames: not in render
     v[CauseRenderThreadRest] = float(rest(render, queue + parts[perf::RenderResolve] + parts[perf::RenderPlan]
                                                  + parts[perf::RenderPrograms] + lists + uploadWait
-                                                 + parts[perf::RenderScenes]));
+                                                 + parts[perf::RenderScenes] + parts[perf::RenderSwap]));
     v[CauseDisplayQueue] = float(queue);
 }
 
@@ -332,13 +334,15 @@ void appendRender(Line& line, const perf::SlowPresent& p)
     const uint32_t* q = p.parts;
     const uint32_t* a = p.partAvgs;
     line.append(" | frame %u interval %.1f ms, render %.1f (avg %.1f): resolve %.1f plan %.1f programs %.1f"
-                " (%u new %.1f) lists %.1f (wait %.1f, steals %u won %u) tex waits %.1f scenes %.1f queue %.1f;"
+                " (%u new %.1f) lists %.1f (wait %.1f, steals %u won %u) tex waits %.1f scenes %.1f swap %.1f early %.1f"
+                " queue %.1f;"
                 " scenes %u draws %u (avg %u %u)",
                 unsigned(p.frame), ms(p.intervalUs), ms(p.renderUs), ms(p.renderAvgUs), ms(q[perf::RenderResolve]),
                 ms(q[perf::RenderPlan]), ms(q[perf::RenderPrograms]), unsigned(q[perf::RenderProgramCreates]),
                 ms(q[perf::RenderProgramCreateUs]), ms(q[perf::RenderLists]), ms(q[perf::RenderListWait]),
                 unsigned(q[perf::RenderListSteals]), unsigned(q[perf::RenderListStealsWon]),
-                ms(q[perf::RenderUploadWait]), ms(q[perf::RenderScenes]), ms(p.queueUs),
+                ms(q[perf::RenderUploadWait]), ms(q[perf::RenderScenes]), ms(q[perf::RenderSwap]),
+                ms(q[perf::RenderEarly]), ms(p.queueUs),
                 unsigned(q[perf::RenderSceneCount]), unsigned(q[perf::RenderDrawCount]),
                 unsigned(a[perf::RenderSceneCount]), unsigned(a[perf::RenderDrawCount]));
 }

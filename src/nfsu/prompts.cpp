@@ -8,7 +8,9 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <string>
 #include <vector>
+#include <unistd.h>
 
 namespace nfsu { namespace prompts
 {
@@ -29,7 +31,7 @@ inline void st16(reg32 a, reg16 v) { memcpy(win32::g_guestBase + a, &v, 2); }
 inline void st32(reg32 a, reg32 v) { memcpy(win32::g_guestBase + a, &v, 4); }
 inline bool valid(reg32 a, reg32 size) { return a && win32::MemMap::isGuestRange(a, size); }
 
-// ---- glyph art (app0:glyphs.bin) ----
+// ---- glyph art (glyphs.bin beside the binary) ----
 
 // Atlas sets: the menu bar key caps (32x32 and their mip levels) and the glyph characters of the two fonts.
 enum Set : reg8 { Key32, Key16, Key8, Tt21, Tt14 };
@@ -570,15 +572,21 @@ const char* const s_axisNames[win32::controls::AxisCount] =
 
 void configure()
 {
-    static const char* const Modes[] = { "vita", "pc" };
+    // Linux: the handhelds' buttons (B, A, Y, X by position, L1/R1, L2/R2; tools/glyphs_handheld.py), from
+    // glyphs.bin beside the binary.
+    static const char* const Modes[] = { "handheld", "pc" };
+    char exe[1024];
+    const ssize_t n = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
+    std::string path = n > 0 ? std::string(exe, size_t(n)) : std::string();
+    path = path.substr(0, path.find_last_of('/') + 1) + "glyphs.bin";
     if (pf::Config::getChoice("button_prompts", Modes, 2, 0) == 1)
     {
         pf::logInfo("button prompts: the game's PC prompts (button_prompts=pc)");
         return;
     }
-    if (!loadAtlas("app0:glyphs.bin"))
+    if (!loadAtlas(path.c_str()))
     {
-        pf::logError("button prompts: app0:glyphs.bin is missing or invalid, keeping the PC prompts");
+        pf::logError("button prompts: %s is missing or invalid, keeping the PC prompts", path.c_str());
         s_glyphs.clear();
         return;
     }
@@ -595,7 +603,8 @@ void configure()
         at += reg32((length + 3) & ~size_t(3));
     }
     win32::controls::setObjectNames(s_buttonNames, 16, s_axisNames);
-    pf::logInfo("button prompts: Vita buttons (button_prompts=vita), %u glyphs", unsigned(s_glyphs.size()));
+    pf::logInfo("button prompts: %s buttons (button_prompts=%s), %u glyphs", Modes[0], Modes[0],
+                unsigned(s_glyphs.size()));
 }
 
 void texture(reg32 t)
@@ -635,6 +644,11 @@ void poll()
     s_pendingKey = 0;
     pollFonts();
     pollStrings();
+}
+
+bool quitHidden()
+{
+    return s_on;
 }
 
 void menuTriangle()

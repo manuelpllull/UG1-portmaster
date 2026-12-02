@@ -23,6 +23,18 @@ namespace nfsu { namespace display
 // its render targets ([0x71AB9C]) not made, the guest makes them (0x40CB80).
 void frame(win32::WinApplication* app, x86::CPU& cpu);
 
+// Draw Distance (the port's setting in the slot of FOG [0x700E94], which no game code reads; saved in the profile with
+// the other display settings): 1 (or 0) is the game's distance, 2..6 shorter. FOG's limit [0x701060], 0 in the exe,
+// is raised to 6. The Animated Texture row of Customize Display Settings shows and steps it as Draw Distance (100%,
+// 85%, 70%, 60%, 50%, 40%); the game's own Fog row stays hidden by its package, and the Animated Texture setting keeps
+// the value the Details preset gave it. The scenery culler (cull.cpp) drops an object once its size on screen times
+// the scale falls below its last level of detail's threshold: small and medium objects go at that fraction of their
+// usual distance, while buildings, the road and the skyline stay.
+double drawDistanceScale();
+
+// Start-up, before the settings are read: the Draw Distance row's limit (6 levels).
+void init();
+
 }}
 
 #endif
