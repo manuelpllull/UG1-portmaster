@@ -1,0 +1,8 @@
+# Boot: Start (Return) skips the movies.
+# Lines: <seconds after start> <xdotool key name> [hold ms]
+20 Return
+30 Return
+40 Return
+50 Return
+60 Return
+75 Return
