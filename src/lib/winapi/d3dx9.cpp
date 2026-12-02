@@ -553,6 +553,12 @@ int effectSamplerStage(const EffectDraw& effect, uint32_t slot)
     return slot < samplerCount(kind, effect.pass) && slot < render::MaxSamplers ? s_samplerStages[kind][slot] : -1;
 }
 
+uint32_t effectWorldViewProjOffset()
+{
+    initOffsets();
+    return s_offsets[PWorldViewProj];
+}
+
 uint32_t effectBlockFloats()
 {
     initOffsets();

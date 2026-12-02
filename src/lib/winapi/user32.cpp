@@ -3,6 +3,7 @@
 #include <x86.h>
 #include <lib/teb.h>
 #include <lib/window.h>
+#include <platform/gxm.h>
 #include <platform/log.h>
 #include <platform/sync.h>
 #include <algorithm>
@@ -22,9 +23,9 @@ static const HDC WindowDC = 0xffff0002;
 static const HCURSOR SystemCursorBase = 0xfffe0000;
 static const HICON SystemIconBase = 0xfffd0000;
 
-// The display is the Vita screen.
-static const int ScreenWidth = 960;
-static const int ScreenHeight = 544;
+// The display: the Vita screen, or the Linux screen.
+#define ScreenWidth int(pf::gxm::displayWidth())
+#define ScreenHeight int(pf::gxm::displayHeight())
 
 enum
 {

@@ -422,15 +422,20 @@ void initInterfaces(WinApplication* app)
 namespace
 {
 
-// Modes offered: the game's own 4:3 list and the Vita display. Back buffers of another size are scaled.
-const D3DDISPLAYMODE s_modes[] = {
-    { 640, 480, 60, D3DFMT_X8R8G8B8 },
-    { 800, 600, 60, D3DFMT_X8R8G8B8 },
-    { pf::gxm::DisplayWidth, pf::gxm::DisplayHeight, 60, D3DFMT_X8R8G8B8 },
-    { 1024, 768, 60, D3DFMT_X8R8G8B8 },
-    { 1280, 960, 60, D3DFMT_X8R8G8B8 },
-};
-const UINT s_modeCount = sizeof(s_modes) / sizeof(s_modes[0]);
+// Modes offered: the game's own 4:3 list and the display. Back buffers of another size are scaled.
+const UINT s_modeCount = 5;
+D3DDISPLAYMODE modeAt(UINT index)
+{
+    static const D3DDISPLAYMODE modes[s_modeCount - 1] = {
+        { 640, 480, 60, D3DFMT_X8R8G8B8 },
+        { 800, 600, 60, D3DFMT_X8R8G8B8 },
+        { 1024, 768, 60, D3DFMT_X8R8G8B8 },
+        { 1280, 960, 60, D3DFMT_X8R8G8B8 },
+    };
+    if (index == 2)
+        return D3DDISPLAYMODE{ pf::gxm::displayWidth(), pf::gxm::displayHeight(), 60, D3DFMT_X8R8G8B8 };
+    return modes[index < 2 ? index : index - 1];
+}
 
 // A Radeon 9700: outside every vendor gate of the effect loader, so technique 0 (the shaders) is chosen.
 const DWORD VendorAti = 0x1002;
@@ -485,7 +490,7 @@ HRESULT Direct3D::EnumAdapterModes(WinApplication* app, x86::CPU& cpu, UINT adap
 {
     if (mode >= GetAdapterModeCount(app, cpu, adapter, format) || !out)
         return D3DERR_INVALIDCALL;
-    *out = s_modes[mode];
+    *out = modeAt(mode);
     out->Format = format;
     return D3D_OK;
 }
@@ -496,7 +501,7 @@ HRESULT Direct3D::GetAdapterDisplayMode(WinApplication* app, x86::CPU& cpu, UINT
     RC_USE(cpu);
     if (adapter != 0 || !out)
         return D3DERR_INVALIDCALL;
-    *out = D3DDISPLAYMODE{ pf::gxm::DisplayWidth, pf::gxm::DisplayHeight, 60, D3DFMT_X8R8G8B8 };
+    *out = D3DDISPLAYMODE{ pf::gxm::displayWidth(), pf::gxm::displayHeight(), 60, D3DFMT_X8R8G8B8 };
     return D3D_OK;
 }
 

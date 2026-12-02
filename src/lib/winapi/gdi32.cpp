@@ -1,5 +1,6 @@
 #include <winapi/gdi32.h>
 #include <x86.h>
+#include <platform/gxm.h>
 #include <platform/log.h>
 #include <cstring>
 
@@ -16,9 +17,9 @@ int GetDeviceCaps(WinApplication* app, x86::CPU& cpu, HDC hdc, int index)
     switch (index)
     {
     case HORZRES:
-        return 960;
+        return int(pf::gxm::displayWidth());
     case VERTRES:
-        return 544;
+        return int(pf::gxm::displayHeight());
     case BITSPIXEL:
         return 16;
     case PLANES:

@@ -16,8 +16,8 @@ namespace win32
 
 // Guest current directory: "X:\" plus components, always ending in a backslash.
 static std::string s_currentDirectory = "C:\\";
-static std::string s_dataDirectory = "ux0:data/NFSUG1VITA/";
-static std::string s_cdDirectory = "ux0:data/NFSUG1VITA/";
+static std::string s_dataDirectory = "gamedata/";     // main.cpp sets the real one (NFSU_DATA)
+static std::string s_cdDirectory = "gamedata/";
 
 static bool isSeparator(char c)
 {
@@ -218,6 +218,13 @@ struct ReadFilterEntry
 // Written before guest code runs, read-only afterwards.
 static std::vector<ReadFilterEntry> s_readFilters;
 
+static File::OpenHook s_openHook = nullptr;
+
+void File::setOpenHook(OpenHook hook)
+{
+    s_openHook = hook;
+}
+
 void File::setReadFilter(const char* pathSuffix, ReadFilter filter)
 {
     s_readFilters.push_back(ReadFilterEntry{ pathSuffix, filter });
@@ -225,6 +232,8 @@ void File::setReadFilter(const char* pathSuffix, ReadFilter filter)
 
 void File::initReadFilter()
 {
+    if (s_openHook)
+        s_openHook(m_filename);
     m_readFilter = nullptr;
     for (const ReadFilterEntry& entry : s_readFilters)
     {

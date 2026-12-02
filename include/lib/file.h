@@ -96,6 +96,10 @@ public:
     // Applies the filter to reads of files opened later whose host path ends with the suffix (lower case).
     // Before guest code runs.
     static void setReadFilter(const char* pathSuffix, ReadFilter filter);
+    // Called with the host path of every File made from now on (opened, duplicated or copied; any thread), before
+    // it is opened. Set before guest code runs.
+    typedef void (*OpenHook)(const std::string& path);
+    static void setOpenHook(OpenHook hook);
 
     operator void*() { return reinterpret_cast<void*>(static_cast<intptr_t>(m_file)+1); }
 private:

@@ -185,8 +185,8 @@ void Device::resetBackBuffer(const D3DPRESENT_PARAMETERS& params)
     m_params = params;
     if (!m_params.BackBufferWidth || !m_params.BackBufferHeight)
     {
-        m_params.BackBufferWidth = pf::gxm::DisplayWidth;
-        m_params.BackBufferHeight = pf::gxm::DisplayHeight;
+        m_params.BackBufferWidth = pf::gxm::displayWidth();
+        m_params.BackBufferHeight = pf::gxm::displayHeight();
     }
     if (m_state.target == m_backBuffer)
         bindSlot(m_state.target, static_cast<Surface*>(nullptr));
@@ -266,6 +266,8 @@ render::Frame* Device::frame(WinApplication* app, x86::CPU& cpu)
             pf::fatal("d3d9: the queue thread would open a frame");
         const bool timed = pf::perf::hitch();
         const uint32_t start = timed ? pf::perf::now() : 0;
+        // timing_log: the release counts as a frame slot wait ("swap" in "perf: game blocked").
+        pf::perf::blocking(pf::perf::BlockSwap);
         app->unlockContext(cpu);
         m_frame = gpu().beginFrame(m_params.BackBufferWidth, m_params.BackBufferHeight);
         app->lockContext(cpu);
@@ -486,6 +488,7 @@ HRESULT Device::draw(WinApplication* app, x86::CPU& cpu, DWORD type, UINT primit
     d.indices = indices;
     d.count = inputs;
     d.vertexCount = count;
+    d.world = render::NoConstants;
     if (s_dumping)
     {
         const Object* t = m_state.textures[0];

@@ -3,7 +3,8 @@
 #include <platform/log.h>
 #include <platform/perf.h>
 #include <nfsu_layout.h>
-#include <psp2/kernel/sysmem.h>
+#include <sys/mman.h>
+#include <cerrno>
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -29,7 +30,6 @@ static x86::reg32 blockMapSize(x86::reg32 memory)
 static x86::reg32 s_simulatedMemory = 0;
 static x86::reg32 s_blockMapSize = 0;
 static x86::reg32 s_arenaSize = 0;
-static SceKernelFreeMemorySizeInfo s_freeAtStart;
 
 x86::reg8* MemMap::s_blocks = nullptr;
 x86::reg32 MemMap::s_blockCount = 0;
@@ -42,48 +42,68 @@ MemMap::Reclaim MemMap::s_reclaim = nullptr;
 Mutex*     MemMap::s_lock = nullptr;
 std::vector<MemMap*> MemMap::s_memMaps;
 
-static SceUID s_arenaBlock = -1;
+static void* s_arena = MAP_FAILED;
+static int s_arenaError = 0;
+static int s_freeAtStartKB = -1;
 
-// The guest address space is one zeroed memblock; pages are always accessible.
-// Runs before main, so failure is reported by MemMap::init once logging is up.
-static SceUID allocBlock(x86::reg32 memory)
+// MemAvailable of /proc/meminfo in KB, -1 if unknown. Runs before main: plain C file reads only.
+static int availableKB()
+{
+    FILE* file = fopen("/proc/meminfo", "r");
+    if (!file)
+        return -1;
+    char line[128];
+    int kb = -1;
+    while (fgets(line, sizeof(line), file))
+    {
+        if (sscanf(line, "MemAvailable: %d kB", &kb) == 1)
+            break;
+    }
+    fclose(file);
+    return kb;
+}
+
+// The guest address space is one anonymous mapping: zero, and backed by memory only where the game writes.
+static void* allocBlock(x86::reg32 memory)
 {
     s_simulatedMemory = memory;
     s_blockMapSize = blockMapSize(memory);
     s_arenaSize = s_sectionLimit + s_blockMapSize + memory;
-    return sceKernelAllocMemBlock("guest", SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_RW, s_arenaSize, nullptr);
+    void* base = mmap(nullptr, s_arenaSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (base == MAP_FAILED)
+        s_arenaError = errno;
+    return base;
 }
 
 static x86::reg8* allocArena()
 {
     x86::reg32 memory = s_minMemory;
-    memset(&s_freeAtStart, 0, sizeof(s_freeAtStart));
-    s_freeAtStart.size = sizeof(s_freeAtStart);
-    if (sceKernelGetFreeMemorySize(&s_freeAtStart) >= 0)
+    s_freeAtStartKB = availableKB();
+    if (s_freeAtStartKB > 0)
     {
-        const x86::reg32 overhead = s_sectionLimit + blockMapSize(s_maxMemory) + s_reserveMemory;
-        const x86::reg32 free = x86::reg32(std::max(0, s_freeAtStart.size_user));
+        const uint64_t free = uint64_t(s_freeAtStartKB) * 1024;
+        const uint64_t overhead = s_sectionLimit + blockMapSize(s_maxMemory) + s_reserveMemory;
         if (free > overhead + s_minMemory)
-            memory = std::min(s_maxMemory, (free - overhead) & ~(1024u * 1024 - 1));
+            memory = x86::reg32(std::min<uint64_t>(s_maxMemory, (free - overhead) & ~uint64_t(1024 * 1024 - 1)));
     }
-    s_arenaBlock = allocBlock(memory);
-    if (s_arenaBlock < 0 && memory > s_minMemory)
-        s_arenaBlock = allocBlock(s_minMemory);
-    if (s_arenaBlock < 0)
-        return nullptr;
-    void* base = nullptr;
-    sceKernelGetMemBlockBase(s_arenaBlock, &base);
-    memset(base, 0, s_arenaSize);
-    return static_cast<x86::reg8*>(base);
+    s_arena = allocBlock(memory);
+    if (s_arena == MAP_FAILED && memory > s_minMemory)
+        s_arena = allocBlock(s_minMemory);
+    return s_arena == MAP_FAILED ? nullptr : static_cast<x86::reg8*>(s_arena);
 }
 
 static void freeArena()
 {
-    if (s_arenaBlock >= 0)
+    if (s_arena != MAP_FAILED)
     {
-        sceKernelFreeMemBlock(s_arenaBlock);
-        s_arenaBlock = -1;
+        munmap(s_arena, s_arenaSize);
+        s_arena = MAP_FAILED;
     }
+}
+
+static int freeUserKB()
+{
+    return s_freeAtStartKB;
 }
 
 x86::reg8* const g_guestBase = allocArena();
@@ -297,12 +317,7 @@ void MemMap::addReport(Report report)
 
 static void logFreeMemory(const char* when)
 {
-    SceKernelFreeMemorySizeInfo info;
-    memset(&info, 0, sizeof(info));
-    info.size = sizeof(info);
-    if (sceKernelGetFreeMemorySize(&info) >= 0)
-        pf::logInfo("memory: free %s: user %d KB, cdram %d KB, phycont %d KB", when, info.size_user / 1024,
-                    info.size_cdram / 1024, info.size_phycont / 1024);
+    pf::logInfo("memory: available %s: %d KB", when, availableKB());
 }
 
 void MemMap::report(x86::reg32 requested)
@@ -397,10 +412,9 @@ bool MemMap::isGuestRange(x86::reg32 address, x86::reg32 size)
 void MemMap::init(x86::reg32 baseAddress, const std::vector<Section>& sections)
 {
     if (!g_guestBase)
-        pf::fatal("guest memory allocation of %u bytes failed: 0x%08x", s_arenaSize, unsigned(s_arenaBlock));
-    pf::logInfo("guest memory: %u bytes at %p, %u KB for blocks (free user memory at startup %d KB, cdram %d KB)",
-                s_arenaSize, static_cast<void*>(g_guestBase), s_simulatedMemory / 1024, s_freeAtStart.size_user / 1024,
-                s_freeAtStart.size_cdram / 1024);
+        pf::fatal("guest memory allocation of %u bytes failed: %s", s_arenaSize, strerror(s_arenaError));
+    pf::logInfo("guest memory: %u bytes at %p, %u KB for blocks (free user memory at startup %d KB)",
+                s_arenaSize, static_cast<void*>(g_guestBase), s_simulatedMemory / 1024, freeUserKB());
     logFreeMemory("after the guest memory");
     s_blockCount = s_simulatedMemory / 4096;
     s_blockSize = s_blockMapSize;

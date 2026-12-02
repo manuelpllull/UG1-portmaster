@@ -130,6 +130,10 @@ private:
 
     FixedState                      m_state = {};
     std::vector<std::vector<float>> m_blocks;       // effect value blocks by id
+    // Per block: WorldViewProj's two factors when it was last set as world x view-projection (CmdProduct of two
+    // matrices): 32 floats, empty when it was set otherwise. Copied into the frame for world draws (DrawCall::world).
+    std::vector<std::vector<float>> m_sources;
+    uint32_t                        m_world = render::NoConstants;   // DrawCall::world of the constants in m_key
     uint32_t                        m_fixedVersion = 1, m_effectVersion = 1;
     const render::TextureStorage*   m_lastTexture = nullptr;    // stage 0 of the last fixed-function draw
     uint32_t                        m_lastEffect = 0;
@@ -253,6 +257,7 @@ bool Resolver::fillState(render::Frame& f, const DrawRecord& record, render::Dra
 {
     render::DrawState& state = draw.state;
     memset(&state, 0, sizeof(state));
+    draw.world = render::NoConstants;
     const DWORD* rs = m_state.renderStates;
     const bool positionT = record.positionT != 0;
     state.layout = record.layout;
@@ -390,6 +395,7 @@ bool Resolver::fillState(render::Frame& f, const DrawRecord& record, render::Dra
     {
         draw.vertexConstants = m_vertexConstants;
         draw.fragmentConstants = m_fragmentConstants;
+        draw.world = m_world;
         return true;
     }
 
@@ -403,10 +409,22 @@ bool Resolver::fillState(render::Frame& f, const DrawRecord& record, render::Dra
     if (fragmentFloats && !(fc = render::allocateConstants(f, fragmentFloats, &draw.fragmentConstants)))
         return false;
 
+    m_world = render::NoConstants;
     if (effect.kind != NoEffect)
     {
         if (vc)
             effectVertexConstants(effect, own, shared, vc);
+        // World programs: the factors of uWvp, when it was set as their product.
+        if (vc && (state.vertexProgram == render::VpWorld || state.vertexProgram == render::VpWorldReflect)
+            && effect.own < m_sources.size() && m_sources[effect.own].size() == 32)
+        {
+            uint32_t at = render::NoConstants;
+            if (float* m = render::allocateConstants(f, 32, &at))
+            {
+                memcpy(m, m_sources[effect.own].data(), 32 * sizeof(float));
+                draw.world = m_world = at;
+            }
+        }
         if (fc)
             effectFragmentConstants(effect, own, shared, fc);
     }
@@ -499,6 +517,12 @@ void Resolver::resolve(render::Frame& f)
         case CmdValues:
         {
             const uint32_t id = header >> 8, offset = w[0] & 0xffff, count = w[0] >> 16;
+            {
+                // A direct write of WorldViewProj: its factors are no longer known.
+                const uint32_t wvp = effectWorldViewProjOffset();
+                if (id < m_sources.size() && offset < wvp + 16 && offset + count > wvp)
+                    m_sources[id].clear();
+            }
             if (id >= m_blocks.size())
                 m_blocks.resize(id + 1);
             std::vector<float>& values = m_blocks[id];
@@ -520,6 +544,19 @@ void Resolver::resolve(render::Frame& f)
                 values.assign(effectBlockFloats(), 0.0f);
             if (offset + 16 <= values.size())
                 matrixProduct(reinterpret_cast<const float*>(w + 2), count, w[1], values.data() + offset);
+            {
+                const uint32_t wvp = effectWorldViewProjOffset();
+                if (offset < wvp + 16 && offset + 16 > wvp)
+                {
+                    if (id >= m_sources.size())
+                        m_sources.resize(id + 1);
+                    if (offset == wvp && count == 2)
+                        m_sources[id].assign(reinterpret_cast<const float*>(w + 2),
+                                             reinterpret_cast<const float*>(w + 2) + 32);
+                    else
+                        m_sources[id].clear();
+                }
+            }
             w += 2 + 16 * count;
             ++m_effectVersion;
             break;

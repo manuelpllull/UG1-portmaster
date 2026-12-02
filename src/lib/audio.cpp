@@ -3,7 +3,7 @@
 #include <platform/log.h>
 #include <platform/perf.h>
 #include <platform/time.h>
-#include <psp2/audioout.h>
+#include <SDL.h>
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -13,6 +13,56 @@ namespace win32
 
 namespace
 {
+
+// The output port: SceAudioOut on the Vita; on Linux an SDL audio device fed by SDL_QueueAudio, where
+// outputBlock waits like sceAudioOutOutput until the device has room (no more than two blocks queued).
+int openPort(x86::reg32 grain, x86::reg32 rate)
+{
+    if (!SDL_WasInit(SDL_INIT_AUDIO) && SDL_InitSubSystem(SDL_INIT_AUDIO) != 0)
+    {
+        pf::logError("audio: SDL audio: %s", SDL_GetError());
+        return -1;
+    }
+    SDL_AudioSpec want, have;
+    SDL_zero(want);
+    want.freq = int(rate);
+    want.format = AUDIO_S16SYS;
+    want.channels = 2;
+    want.samples = Uint16(grain);
+    // No changes allowed: SDL converts to whatever the device takes.
+    const SDL_AudioDeviceID device = SDL_OpenAudioDevice(nullptr, 0, &want, &have, 0);
+    if (device == 0)
+    {
+        pf::logError("audio: SDL_OpenAudioDevice at %u Hz: %s", rate, SDL_GetError());
+        return -1;
+    }
+    pf::logInfo("audio: SDL driver %s", SDL_GetCurrentAudioDriver());
+    SDL_PauseAudioDevice(device, 0);
+    return int(device);
+}
+
+void closePort(int port)
+{
+    SDL_CloseAudioDevice(SDL_AudioDeviceID(port));
+}
+
+// A new rate: the device is opened again (the caller keeps the new id).
+int reopenPort(int port, x86::reg32 grain, x86::reg32 rate)
+{
+    closePort(port);
+    return openPort(grain, rate);
+}
+
+void outputBlock(int port, const x86::sreg16* samples, x86::reg32 grain)
+{
+    const SDL_AudioDeviceID device = SDL_AudioDeviceID(port);
+    const Uint32 bytes = grain * 2 * sizeof(x86::sreg16);
+    while (SDL_GetQueuedAudioSize(device) > bytes)
+        SDL_Delay(2);
+    SDL_QueueAudio(device, samples, bytes);
+}
+
+const x86::reg32 s_minGrain = 64;
 
 // Hundredths of a decibel to a Q15 gain; -10000 and below is silence.
 x86::sreg32 attenuationToGain(x86::sreg32 hundredthsDb)
@@ -122,10 +172,7 @@ AudioDevice::~AudioDevice()
         delete m_thread;
     }
     if (m_port >= 0)
-    {
-        sceAudioOutOutput(m_port, nullptr);
-        sceAudioOutReleasePort(m_port);
-    }
+        closePort(m_port);
 }
 
 x86::reg32 AudioDevice::portRate(x86::reg32 sampleRate)
@@ -142,7 +189,7 @@ x86::reg32 AudioDevice::portRate(x86::reg32 sampleRate)
 x86::reg32 AudioDevice::grainFrames(x86::reg32 sampleRate)
 {
     const x86::reg32 frames = (sampleRate * s_blockMs / 1000 + 63) & ~63u;
-    return std::min(std::max<x86::reg32>(frames, SCE_AUDIO_MIN_LEN), s_maxGrain);
+    return std::min(std::max<x86::reg32>(frames, s_minGrain), s_maxGrain);
 }
 
 // Opens the port, or changes its rate. Audio thread, or the constructor before it starts.
@@ -152,17 +199,11 @@ bool AudioDevice::configurePort(x86::reg32 rate)
     int result;
     if (m_port < 0)
     {
-        result = m_port = sceAudioOutOpenPort(SCE_AUDIO_OUT_PORT_TYPE_BGM, grain, rate, SCE_AUDIO_OUT_MODE_STEREO);
-        if (m_port >= 0)
-        {
-            int volume[2] = { SCE_AUDIO_VOLUME_0DB, SCE_AUDIO_VOLUME_0DB };
-            sceAudioOutSetVolume(m_port, SceAudioOutChannelFlag(SCE_AUDIO_VOLUME_FLAG_L_CH | SCE_AUDIO_VOLUME_FLAG_R_CH),
-                                 volume);
-        }
+        result = m_port = openPort(grain, rate);
     }
     else
     {
-        result = sceAudioOutSetConfig(m_port, grain, rate, SCE_AUDIO_OUT_MODE_STEREO);
+        result = m_port = reopenPort(m_port, grain, rate);
     }
     if (result < 0)
     {
@@ -269,7 +310,10 @@ void AudioDevice::run()
                 saturated = 0;
             }
         }
-        sceAudioOutOutput(m_port, m_output);
+        if (m_port >= 0)
+            outputBlock(m_port, m_output, m_grain);
+        else
+            pf::sleepMs(s_blockMs);
     }
 }
 

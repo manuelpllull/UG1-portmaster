@@ -1,7 +1,14 @@
 #include <lib/controls.h>
 #include <platform/config.h>
-#include <psp2/ctrl.h>
-#include <psp2/touch.h>
+#include <lib/window.h>
+#include <platform/log.h>
+#include <platform/time.h>
+#include <SDL.h>
+#include <platform/gxm.h>
+#include <atomic>
+#include <cstdlib>
+#include <pthread.h>
+#include <unistd.h>
 #include <cmath>
 #include <cstring>
 #include <iterator>
@@ -10,8 +17,9 @@ namespace win32 { namespace controls
 {
 
 // The Vita pad is presented as the EMS USB2 PlayStation 2 adapter (VID 0B43, PID 0003): the game has a built-in
-// binding table for that product, so no binding file is needed.
-const char* const JoystickName       = "Vita Gamepad";
+// binding table for that product, so no binding file is needed. On Linux the handheld's pad is presented the same
+// way, its buttons read by position as the Vita's (readPad).
+const char* const JoystickName       = "Gamepad";
 const x86::reg32  JoystickDeviceType = 0x0204;      // DIDEVTYPE_JOYSTICK, DIDEVTYPEJOYSTICK_GAMEPAD
 const GUID        JoystickProduct    = { 0x00030B43, 0x0000, 0x0000, { 0, 0, 'P', 'I', 'D', 'V', 'I', 'D' } };
 
@@ -75,6 +83,10 @@ struct Chord
 static const Chord s_chords[] =
 {
     { Triangle,  0, -1, true  },    // text entry
+    // Handled in readPad (Linux); listed so they neither reach the game nor count as a Select tap.
+    { Start,     0, -1, false },    // held a second: quit
+    { R,         0, -1, false },    // swap the d-pad and the left stick
+    { L,         0, -1, false },    // performance overlay
 };
 
 // How long a Select tap holds its button, enough for one game frame at 10 fps.
@@ -89,8 +101,6 @@ static const float s_stickLinear     = 0.6f;
 // Right stick deflection at which hat 1 reports a direction.
 static const float s_rightHatThreshold = 0.5f;
 
-// Horizontal centre of the rear panel (1920x890 starting at y 108).
-static const int s_panelCentreX = 960;
 
 // ---- Keys ----
 
@@ -199,71 +209,236 @@ const char* axisName(Axis axis)
 
 // ---- Pad ----
 
-struct PadButton
-{
-    uint32_t mask;
-    Input    input;
-};
+// The handheld's pad through SDL's game controller API. Buttons by position, as on the Vita: SDL names them by an
+// Xbox pad's places (A bottom, B right, X left, Y top), which are the PlayStation's Cross, Circle, Square and
+// Triangle. L1 / R1 are the Vita's L / R, L2 / R2 the rear touch halves (shift down / up).
+//
+// Chords with Select (also in s_chords, so the game never sees them):
+//   Select + Start held QuitHoldMs: the game is asked to close (WM_QUIT); if it is still running QuitGraceMs later
+//                                   the process ends. PortMaster's gptokeyb hotkey kills it too.
+//   Select + R1: the d-pad and the left stick swap (NFSU_DPAD_STICK=1 starts swapped).
+//   Select + L1: the frame rate meter (shown or hidden; show_fps=on starts with it shown).
+// NFSU_SWAP_AB=1 / NFSU_SWAP_XY=1 swap the bottom and right / left and top buttons, for a pad whose mapping comes
+// out crossed. muOS's own pad maps its buttons by the letters printed on them: they are put back by position
+// (NFSU_FACE_FIX=0 keeps muOS's mapping).
 
-static const PadButton s_padButtons[] =
-{
-    { SCE_CTRL_CROSS,    Cross     },
-    { SCE_CTRL_CIRCLE,   Circle    },
-    { SCE_CTRL_SQUARE,   Square    },
-    { SCE_CTRL_TRIANGLE, Triangle  },
-    { SCE_CTRL_LTRIGGER, L         },
-    { SCE_CTRL_RTRIGGER, R         },
-    { SCE_CTRL_SELECT,   Select    },
-    { SCE_CTRL_START,    Start     },
-    { SCE_CTRL_UP,       DpadUp    },
-    { SCE_CTRL_DOWN,     DpadDown  },
-    { SCE_CTRL_LEFT,     DpadLeft  },
-    { SCE_CTRL_RIGHT,    DpadRight },
-};
+static const Uint32 QuitHoldMs = 1000;
+static const Uint32 QuitGraceMs = 5000;
+static const float  SwapOn = 0.5f;      // stick to d-pad: pressed past half tilt,
+static const float  SwapOff = 0.3f;     // released under 30%
+static const int    TriggerOn = 32767 / 3;
 
-static bool s_touchReady = false;
-static bool s_rearTouch = true;
+static SDL_GameController* s_pad = nullptr;
+static bool   s_padInit = false;
+static bool   s_swapAB = false, s_swapXY = false, s_faceFix = true;
+static bool   s_swapped = false;
+static Uint32 s_quitSince = 0;
+static bool   s_quitting = false;
+static bool   s_comboR = false, s_comboL = false;
+static uint32_t s_stickDirs = 0;        // swapped: d-pad directions the left stick holds (hysteresis)
 
-// Setting rear_touch (on by default) turns the rear touch inputs off.
-static void initTouch()
+static bool envOn(const char* name, bool otherwise)
 {
-    s_touchReady = true;
-    s_rearTouch = pf::Config::getBool("rear_touch", true);
-    if (s_rearTouch)
-        sceTouchSetSamplingState(SCE_TOUCH_PORT_BACK, SCE_TOUCH_SAMPLING_STATE_START);
+    const char* e = getenv(name);
+    return e && *e ? e[0] == '1' : otherwise;
 }
 
-static float stickValue(unsigned char raw)
+static void* quitBackstop(void*)
 {
-    return (float(raw) - 127.5f) / 127.5f;
+    usleep(QuitGraceMs * 1000);
+    pf::logInfo("quit: the game did not close in %u ms, ending it", unsigned(QuitGraceMs));
+    pf::logShutdown();
+    _Exit(0);
+}
+
+static void requestQuit()
+{
+    pf::logInfo("quit: Select+Start held");
+    s_quitting = true;
+    Window::postQuit();
+    pthread_t thread;
+    if (pthread_create(&thread, nullptr, &quitBackstop, nullptr) == 0)
+        pthread_detach(thread);
+}
+
+// muOS-Keys maps its face buttons by their letters (Nintendo's places): put them back by position.
+static void faceFix()
+{
+    static const char kLabel[] = ",a:b2,b:b3,x:b4,y:b5,";
+    static const char kPlace[] = ",a:b3,b:b2,x:b5,y:b4,";
+    const char* name = SDL_GameControllerName(s_pad);
+    if (!s_faceFix || !name || strcmp(name, "muOS-Keys") != 0)
+        return;
+    char* mapping = SDL_GameControllerMapping(s_pad);
+    if (!mapping)
+        return;
+    if (char* at = strstr(mapping, kLabel))
+    {
+        memcpy(at, kPlace, sizeof(kPlace) - 1);
+        if (SDL_GameControllerAddMapping(mapping) >= 0)
+            pf::logInfo("input: muOS's pad maps its face buttons by their letters; by position here "
+                        "(NFSU_FACE_FIX=0 to keep them)");
+    }
+    SDL_free(mapping);
+}
+
+static void openPad()
+{
+    if (!s_padInit)
+    {
+        s_padInit = true;
+        SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
+        if (!SDL_WasInit(SDL_INIT_GAMECONTROLLER) && SDL_InitSubSystem(SDL_INIT_GAMECONTROLLER) != 0)
+            pf::logError("input: SDL game controllers: %s", SDL_GetError());
+        s_swapAB = envOn("NFSU_SWAP_AB", false);
+        s_swapXY = envOn("NFSU_SWAP_XY", false);
+        s_faceFix = envOn("NFSU_FACE_FIX", true);
+        s_swapped = envOn("NFSU_DPAD_STICK", false);
+        if (s_swapped)
+            pf::logInfo("input: d-pad and left stick swapped (NFSU_DPAD_STICK=1)");
+    }
+    if (s_pad && SDL_GameControllerGetAttached(s_pad))
+        return;
+    if (s_pad)
+    {
+        SDL_GameControllerClose(s_pad);
+        s_pad = nullptr;
+    }
+    for (int i = 0; i < SDL_NumJoysticks(); ++i)
+    {
+        if (!SDL_IsGameController(i))
+            continue;
+        s_pad = SDL_GameControllerOpen(i);
+        if (s_pad)
+        {
+            pf::logInfo("input: pad \"%s\"", SDL_GameControllerName(s_pad));
+            faceFix();
+            break;
+        }
+    }
+}
+
+static float axisValue(SDL_GameControllerAxis axis)
+{
+    const float v = float(SDL_GameControllerGetAxis(s_pad, axis)) / 32767.0f;
+    return v < -1.0f ? -1.0f : v > 1.0f ? 1.0f : v;
+}
+
+// NFSU_KEYBOARD=1: the keyboard as a pad (smoke tests on a PC, tools/smoke): arrows the d-pad, Return Start, X Cross,
+// C Circle, Z Square, S Triangle, Escape Select, Q L1, W R1. Off by default: on the handhelds gptokeyb may turn the pad
+// into keys, which would then count twice.
+static uint32_t keyboardInputs()
+{
+    static const bool on = [] {
+        const char* v = getenv("NFSU_KEYBOARD");
+        return v && *v == '1';
+    }();
+    if (!on)
+        return 0;
+    SDL_PumpEvents();
+    SDL_FlushEvents(SDL_FIRSTEVENT, SDL_LASTEVENT);
+    const Uint8* keys = SDL_GetKeyboardState(nullptr);
+    static const struct { SDL_Scancode key; Input input; } Map[] = {
+        { SDL_SCANCODE_UP, DpadUp }, { SDL_SCANCODE_DOWN, DpadDown }, { SDL_SCANCODE_LEFT, DpadLeft },
+        { SDL_SCANCODE_RIGHT, DpadRight }, { SDL_SCANCODE_RETURN, Start }, { SDL_SCANCODE_X, Cross },
+        { SDL_SCANCODE_C, Circle }, { SDL_SCANCODE_Z, Square }, { SDL_SCANCODE_S, Triangle },
+        { SDL_SCANCODE_ESCAPE, Select }, { SDL_SCANCODE_Q, L }, { SDL_SCANCODE_W, R },
+    };
+    uint32_t inputs = 0;
+    for (const auto& m : Map)
+        if (keys[m.key])
+            inputs |= bit(m.input);
+    static uint32_t s_logged = 0;
+    if (inputs != s_logged)
+    {
+        pf::logInfo("input: keyboard pad 0x%04x", unsigned(inputs));
+        s_logged = inputs;
+    }
+    return inputs;
 }
 
 PadSample readPad()
 {
-    if (!s_touchReady)
-        initTouch();
-    SceCtrlData pad;
-    memset(&pad, 0, sizeof(pad));
-    sceCtrlPeekBufferPositive(0, &pad, 1);
-
     PadSample sample;
-    sample.inputs = 0;
-    for (const PadButton& button : s_padButtons)
+    memset(&sample, 0, sizeof(sample));
+    const uint32_t typed = keyboardInputs();
+    openPad();
+    if (!s_pad)
     {
-        if (pad.buttons & button.mask)
-            sample.inputs |= bit(button.input);
+        sample.inputs = typed;
+        return sample;
     }
-    sample.sticks[0] = stickValue(pad.lx);
-    sample.sticks[1] = stickValue(pad.ly);
-    sample.sticks[2] = stickValue(pad.rx);
-    sample.sticks[3] = stickValue(pad.ry);
+    SDL_GameControllerUpdate();
 
-    SceTouchData touch;
-    if (s_rearTouch && sceTouchPeek(SCE_TOUCH_PORT_BACK, &touch, 1) >= 0)
+    auto held = [](SDL_GameControllerButton button) { return SDL_GameControllerGetButton(s_pad, button) != 0; };
+    const bool a = held(SDL_CONTROLLER_BUTTON_A), b = held(SDL_CONTROLLER_BUTTON_B);
+    const bool x = held(SDL_CONTROLLER_BUTTON_X), y = held(SDL_CONTROLLER_BUTTON_Y);
+    uint32_t inputs = typed & ~(bit(DpadUp) | bit(DpadDown) | bit(DpadLeft) | bit(DpadRight));
+    if (s_swapAB ? b : a) inputs |= bit(Cross);
+    if (s_swapAB ? a : b) inputs |= bit(Circle);
+    if (s_swapXY ? y : x) inputs |= bit(Square);
+    if (s_swapXY ? x : y) inputs |= bit(Triangle);
+    if (held(SDL_CONTROLLER_BUTTON_LEFTSHOULDER))  inputs |= bit(L);
+    if (held(SDL_CONTROLLER_BUTTON_RIGHTSHOULDER)) inputs |= bit(R);
+    if (SDL_GameControllerGetAxis(s_pad, SDL_CONTROLLER_AXIS_TRIGGERLEFT) > TriggerOn)  inputs |= bit(RearLeft);
+    if (SDL_GameControllerGetAxis(s_pad, SDL_CONTROLLER_AXIS_TRIGGERRIGHT) > TriggerOn) inputs |= bit(RearRight);
+    if (held(SDL_CONTROLLER_BUTTON_BACK))  inputs |= bit(Select);
+    if (held(SDL_CONTROLLER_BUTTON_START)) inputs |= bit(Start);
+    uint32_t dpad = typed & (bit(DpadUp) | bit(DpadDown) | bit(DpadLeft) | bit(DpadRight));
+    if (held(SDL_CONTROLLER_BUTTON_DPAD_UP))    dpad |= bit(DpadUp);
+    if (held(SDL_CONTROLLER_BUTTON_DPAD_DOWN))  dpad |= bit(DpadDown);
+    if (held(SDL_CONTROLLER_BUTTON_DPAD_LEFT))  dpad |= bit(DpadLeft);
+    if (held(SDL_CONTROLLER_BUTTON_DPAD_RIGHT)) dpad |= bit(DpadRight);
+    float lx = axisValue(SDL_CONTROLLER_AXIS_LEFTX), ly = axisValue(SDL_CONTROLLER_AXIS_LEFTY);
+    sample.sticks[2] = axisValue(SDL_CONTROLLER_AXIS_RIGHTX);
+    sample.sticks[3] = axisValue(SDL_CONTROLLER_AXIS_RIGHTY);
+
+    const bool select = (inputs & bit(Select)) != 0;
+    // Select + Start held: quit.
+    if (select && (inputs & bit(Start)))
     {
-        for (SceUInt32 i = 0; i < touch.reportNum && i < SCE_TOUCH_MAX_REPORT; ++i)
-            sample.inputs |= bit(touch.report[i].x < s_panelCentreX ? RearLeft : RearRight);
+        const Uint32 now = SDL_GetTicks();
+        if (!s_quitSince)
+            s_quitSince = now ? now : 1;
+        else if (!s_quitting && now - s_quitSince >= QuitHoldMs)
+            requestQuit();
     }
+    else
+    {
+        s_quitSince = 0;
+    }
+    // Select + R1: swap; Select + L1: overlay. Once per press.
+    const bool comboR = select && (inputs & bit(R));
+    if (comboR && !s_comboR)
+    {
+        s_swapped = !s_swapped;
+        s_stickDirs = 0;
+        pf::logInfo("input: %s", s_swapped ? "the d-pad steers, the left stick moves the d-pad" : "d-pad and stick as normal");
+    }
+    s_comboR = comboR;
+    const bool comboL = select && (inputs & bit(L));
+    if (comboL && !s_comboL)
+        pf::gxm::Device::get().toggleFps();
+    s_comboL = comboL;
+
+    if (s_swapped)
+    {
+        // The left stick drives the d-pad, with hysteresis, and the d-pad gives full stick deflection.
+        auto dir = [](uint32_t dirs, Input input, float v) {
+            const bool on = (dirs & bit(input)) ? v > SwapOff : v > SwapOn;
+            return on ? bit(input) : 0u;
+        };
+        s_stickDirs = dir(s_stickDirs, DpadLeft, -lx) | dir(s_stickDirs, DpadRight, lx)
+                    | dir(s_stickDirs, DpadUp, -ly) | dir(s_stickDirs, DpadDown, ly);
+        const float dx = float((dpad & bit(DpadRight)) ? 1 : 0) - float((dpad & bit(DpadLeft)) ? 1 : 0);
+        const float dy = float((dpad & bit(DpadDown)) ? 1 : 0) - float((dpad & bit(DpadUp)) ? 1 : 0);
+        dpad = s_stickDirs;
+        lx = dx;
+        ly = dy;
+    }
+    sample.inputs = inputs | dpad;
+    sample.sticks[0] = lx;
+    sample.sticks[1] = ly;
     return sample;
 }
 

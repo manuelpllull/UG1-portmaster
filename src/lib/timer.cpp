@@ -5,7 +5,8 @@
 #include <platform/perf.h>
 #include <platform/sync.h>
 #include <platform/time.h>
-#include <psp2/rtc.h>
+#include <ctime>
+#include <sys/time.h>
 #include <lib/thread.h>
 #include <algorithm>
 #include <vector>
@@ -188,16 +189,20 @@ static TimerService* s_service = nullptr;
 
 void getSystemTime(SYSTEMTIME* systemTime)
 {
-    SceDateTime now;
-    sceRtcGetCurrentClockLocalTime(&now);
-    systemTime->wYear = WORD(now.year);
-    systemTime->wMonth = WORD(now.month);
-    systemTime->wDayOfWeek = WORD(sceRtcGetDayOfWeek(now.year, now.month, now.day));
-    systemTime->wDay = WORD(now.day);
-    systemTime->wHour = WORD(now.hour);
-    systemTime->wMinute = WORD(now.minute);
-    systemTime->wSecond = WORD(now.second);
-    systemTime->wMilliseconds = WORD(now.microsecond / 1000);
+    timeval tv;
+    gettimeofday(&tv, nullptr);
+    tm local;
+    const time_t seconds = tv.tv_sec;
+    localtime_r(&seconds, &local);
+    systemTime->wYear = WORD(local.tm_year + 1900);
+    systemTime->wMonth = WORD(local.tm_mon + 1);
+    systemTime->wDayOfWeek = WORD(local.tm_wday);
+    systemTime->wDay = WORD(local.tm_mday);
+    systemTime->wHour = WORD(local.tm_hour);
+    systemTime->wMinute = WORD(local.tm_min);
+    systemTime->wSecond = WORD(local.tm_sec);
+    systemTime->wMilliseconds = WORD(tv.tv_usec / 1000);
+    return;
 }
 
 x86::reg32 timeGetTickCount()

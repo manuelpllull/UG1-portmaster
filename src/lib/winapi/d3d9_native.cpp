@@ -6,7 +6,7 @@
 #include <platform/log.h>
 #include <platform/perf.h>
 #include <platform/sync.h>
-#include <psp2/kernel/processmgr.h>
+#include <platform/time.h>
 
 #include <atomic>
 #include <cstdio>
@@ -466,7 +466,7 @@ inline bool deferringEffect(const x86::CPU& cpu, reg32 handle)
 
 inline uint32_t clockUs()
 {
-    return sceKernelGetProcessTimeLow();
+    return pf::clockUsLow();
 }
 
 // The queue thread, at its waiting drain.

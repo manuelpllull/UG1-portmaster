@@ -240,7 +240,26 @@ void pump()
     }
     postKeys(state.keys);
     if (s_imeOpen)
+    {
+        // An on-screen keyboard (Linux) reads the pad through these; the Vita's dialog reads it itself.
+        using controls::bit;
+        uint32_t keys = 0;
+        const auto set = [&keys, &pad](uint32_t inputs, uint32_t key) { if (pad.inputs & inputs) keys |= key; };
+        set(bit(controls::DpadUp), pf::ime::PadUp);
+        set(bit(controls::DpadDown), pf::ime::PadDown);
+        set(bit(controls::DpadLeft), pf::ime::PadLeft);
+        set(bit(controls::DpadRight), pf::ime::PadRight);
+        set(bit(controls::Cross), pf::ime::PadType);
+        set(bit(controls::Circle), pf::ime::PadErase);
+        set(bit(controls::Triangle), pf::ime::PadShift);
+        set(bit(controls::Square), pf::ime::PadSpace);
+        set(bit(controls::Start), pf::ime::PadDone);
+        set(bit(controls::Select), pf::ime::PadCancel);
+        keys |= pad.sticks[1] < -0.5f ? pf::ime::PadUp : pad.sticks[1] > 0.5f ? pf::ime::PadDown : 0u;
+        keys |= pad.sticks[0] < -0.5f ? pf::ime::PadLeft : pad.sticks[0] > 0.5f ? pf::ime::PadRight : 0u;
+        pf::ime::padKeys(keys);
         updateIme();
+    }
     typeNext(now);
     s_state = state;
 }

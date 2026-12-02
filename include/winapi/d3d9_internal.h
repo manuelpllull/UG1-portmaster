@@ -704,6 +704,8 @@ void markEffectValuesDirty();
 // projected: stage 0 TEXTURETRANSFORMFLAGS has PROJECTED and the draw has four texture coordinates (ps_1_1 divides
 // them by the last one).
 uint32_t effectBlockFloats();
+// Float offset of WorldViewProj in a value block (the resolver keeps the matrices of its product).
+uint32_t effectWorldViewProjOffset();
 void effectBinding(const EffectDraw& effect, const float* own, const float* shared, bool projected,
                    EffectBinding& binding);
 void effectVertexConstants(const EffectDraw& effect, const float* own, const float* shared, float* out);
