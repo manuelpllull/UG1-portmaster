@@ -41,6 +41,9 @@
 #include <deque>
 #include <thread>
 #include <unistd.h>
+#ifdef __linux__
+#include <sys/prctl.h>
+#endif
 #include <map>
 #include <string>
 #include <unordered_map>
@@ -229,11 +232,13 @@ struct Texture : render::TextureStorage
     GLenum                  format = 0, type = 0;   // of the uploaded levels
     bool                    mipComplete = false;    // every level down to 1x1
     render::Sampler         applied = { 0xff, 0xff, 0xff, 0xff };
-    // gles_pipeline: a target the second context writes keeps two versions (name for even frames, alt for odd),
+    // gles_pipeline: a target the second context writes keeps 4 versions (versions[0] mirrors name when versioned),
     // each with the frame that last wrote it.
+    static constexpr uint32_t VersionCount = 4;
     std::atomic<bool>       versioned{false};
-    GLuint                  alt = 0;
-    std::atomic<uint32_t>   written[2] = {};
+    GLuint                  versions[VersionCount] = {};
+    std::atomic<uint32_t>   written[VersionCount] = {};
+    std::atomic<bool>       mainOwned{false};
     // gles_split (planning thread): the frame whose plan already asked for its upload.
     uint32_t                splitFrame = ~0u;
     // gles_early: queued once, at its first write (earlySeen); in the queue (earlyMutex); the time of its last write
@@ -245,14 +250,21 @@ struct Texture : render::TextureStorage
 
 struct Depth : render::DepthStorage
 {
-    GLuint name = 0;    // render thread
+    GLuint name = 0;    // render thread (mainCtx)
+    GLuint auxName = 0; // second context (auxCtx when gles_pipeline is on)
 };
 
 struct Buffer : render::BufferStorage
 {
-    // Render thread (gles_vbo): its GL buffer and the writes it holds.
+    // Render thread (gles_vbo / gles_static): its GL buffer, the writes it holds, and a 1-entry inline VAO cache
+    // per context (0 = mainCtx, 1 = auxCtx).
     GLuint      name = 0;
     uint32_t    uploaded = ~0u;
+    struct CachedVao
+    {
+        GLuint      vao = 0, ibName = 0;
+        uint32_t    layoutInputs = 0, vbWrites = 0, ibWrites = 0, gen = 0;
+    }           cachedVao[2];
     // gles_early: in the queue (earlyMutex), and when it was made (SDL ticks).
     bool        earlyQueued = false;
     uint32_t    createdMs = 0;
@@ -292,17 +304,37 @@ struct Slot
     bool                            inFlight = false;   // Impl::lock
     uint32_t                        vblanks = 1;
     Texture*                        offscreen = nullptr;    // the back buffer
+    struct StaticRef
+    {
+        Buffer*     vb = nullptr;
+        Buffer*     ib = nullptr;
+        uint32_t    vbOff = 0, ibOff = 0;
+    };
+    std::vector<StaticRef>          staticRefs;         // resolved on aux/preresolve when gles_pipeline && gles_static
+    std::atomic<bool>               preResolved{false};
 };
 
 // A linked program pair and what the draws set in it.
 struct Program
 {
+    struct ActiveField
+    {
+        GLint       loc;
+        uint16_t    offset;
+        uint16_t    count;
+    };
     GLuint      id = 0;
     bool        ok = false;
     GLint       pixel = -1;
     GLint       vertexFields[16];
     GLint       fragmentFields[8];
+    ActiveField activeVertexFields[16];
+    ActiveField activeFragmentFields[8];
+    uint8_t     activeVertexCount = 0;
+    uint8_t     activeFragmentCount = 0;
     uint16_t    attributes = 0;         // usages the program reads
+    uint8_t     lastLayout = 0xff;
+    uint16_t    lastLayoutArrays = 0;
     // Last uploaded: frame index and constant offsets, viewport.
     uint32_t    frame = 0, vertexConstants = ~0u, fragmentConstants = ~0u;
     uint32_t    viewportFrame = 0;
@@ -647,6 +679,23 @@ struct Device::Impl
     // buffer, index buffer, layout, inputs) with offsets from the buffer's start, and a base vertex for the draw's
     // place in it. Other draws keep client arrays in vertex array 0. Off by default.
     bool                    staticBuffers = false;
+    bool                    batch2d = true;
+    bool                    sortOpaque = true;
+    bool                    fastBind = true;
+    bool                    mergeStatic = true;
+    static const size_t     SplitBatchCap = 2u << 20;
+    std::vector<uint8_t>    splitBatchVerts;
+    size_t                  splitBatchUsed = 0;
+    std::vector<uint32_t>   splitOrder;
+    struct SortItem
+    {
+        uint32_t    idx;
+        uint32_t    ibOff;
+        uint64_t    key1, key2;
+        const void* vb;
+        const void* ib;
+    };
+    std::vector<SortItem>   splitSortItems;
     struct VaoKey
     {
         GLuint      vb, ib;
@@ -660,13 +709,20 @@ struct Device::Impl
             return size_t((uint64_t(k.vb) * 0x9E3779B97F4A7C15ull) ^ (uint64_t(k.ib) << 20) ^ k.layoutInputs);
         }
     };
-    std::unordered_map<VaoKey, GLuint, VaoKeyHash> vaos;     // render thread
     GLuint staticUpload(Buffer* b);
     GLuint vaoFor(Buffer* vb, Buffer* ib, uint8_t layoutId, uint32_t inputs);
-    bool planStatic(const render::DrawCall& d, const render::VertexLayout& layout, uint32_t attributes);
+    void sortSceneOpaque(const render::Frame& frame, const render::Scene& scene, bool depth,
+                         std::vector<uint32_t>& order, std::vector<SortItem>& items,
+                         const Slot::StaticRef* staticRefs);
+    uint32_t mergeSceneBatch2d(const render::Frame& frame, const render::Scene& scene,
+                               const std::vector<uint32_t>& order, uint32_t startIdx,
+                               std::vector<uint8_t>& verts, size_t& used, render::DrawCall* mergedOut);
     struct SplitStats
     {
         uint32_t frames = 0, uploads = 0, staticDraws = 0, vaoBinds = 0, vaoCreates = 0;
+        uint32_t drawElements = 0, drawArrays = 0, uniformCalls = 0, pixelCalls = 0;
+        uint32_t texBinds = 0, samplerBinds = 0, fboBinds = 0, programBinds = 0;
+        uint32_t batched2dRemoved = 0, sortedOpaqueRuns = 0;
         uint64_t staticBytes = 0;
         uint64_t planUs = 0, replayUs = 0, waitUs = 0, words = 0, uploadUs = 0;
     }                       splitStats;
@@ -675,6 +731,7 @@ struct Device::Impl
     void splitRun();
     void planScenes(render::Frame& frame);
     void planDraw(const render::Frame& frame, const render::DrawCall& d);
+    bool planStatic(const render::Frame& frame, const render::DrawCall& d, const render::VertexLayout& layout, uint32_t attributes);
     void drawFrameSplit(render::Frame& frame);
     void replaySplit(render::Frame& frame);
     GLuint splitSampler(uint32_t key);
@@ -796,7 +853,7 @@ struct Device::Impl
         uint64_t    setupUs = 0;                        // the rest of draw(): programs, constants, textures, state
         uint64_t    uploadUs = 0;                       // frame data, buffers and textures uploaded
         uint32_t    bufferUploads = 0, programs = 0, textureBinds = 0, samplerSets = 0, blockBinds = 0;
-        uint32_t    uniformCalls = 0, uniformSkips = 0, pointerCalls = 0, pointerSkips = 0;
+        uint32_t    uniformCalls = 0, uniformSkips = 0, pointerCalls = 0, pointerSkips = 0, mergedStaticDraws = 0;
         // Merge potential (timing_log): consecutive draws of a scene against the one before. "Joinable": same state,
         // viewport and constant values, triangle lists, so one GL draw could do both without a visible change;
         // either on the same vertices (indices concatenated) or on others (vertices copied, bytes counted).
@@ -823,9 +880,15 @@ struct Device::Impl
         std::map<uint64_t, uint32_t> textureClasses;    // (format, levels, width, height) -> textures seen (frames)
         // Draws by pass: the target's kind and size (back buffer, cube face, 2D target), summed over the frames.
         std::map<std::string, uint32_t> passDraws;
+        std::map<std::string, uint64_t> passUs;
+        uint64_t    gpuProbeUs = 0;
+        uint32_t    gpuProbeCount = 0, gpuProbeMaxUs = 0;
+        uint64_t    acquireUs = 0, waitAuxUs = 0;
+        uint32_t    acquireMaxUs = 0;
         uint64_t    bufferBytes = 0, arenaBytes = 0, constantBytes = 0;
     };
     bool                    statsOn = false;
+    bool                    gpuProbe = false;
     // hitch_log: the render thread's one-off GL work of the current frame (texture and buffer uploads, garbage),
     // its waits for the split plan and its program creations, as render parts (perf.h) of the present.
     bool                    hitchOn = false;
@@ -846,7 +909,8 @@ struct Device::Impl
     std::string             programListPath;        // render thread, from programListRequest
     std::string             programListRequest;     // usePrograms (under lock)
     std::string             programListStamp;       // the build, driver and settings the binaries belong to
-    std::map<uint32_t, std::shared_ptr<const ProgramEntry>> programEntries;    // render thread
+    std::mutex              programEntriesMutex;
+    std::map<uint32_t, std::shared_ptr<const ProgramEntry>> programEntries;    // programEntriesMutex
     bool                    programBinaries = false;    // the driver hands binaries out and takes them back
     bool                    programListDirty = false;
     uint64_t                programListSavedUs = 0;
@@ -914,9 +978,17 @@ struct Device::Impl
     // on the window draws the queued images in order and swaps. So a frame that takes up to about two frame periods
     // still makes its vblank when the one before was quick, for one more frame of latency. The render thread's context
     // moves to a pbuffer (or none); framePresented gets each image's display time from the presenter.
-    static const uint32_t   PresentImages = 3;
+    static const uint32_t   MaxPresentImages = 12;
+    uint32_t                presentImageCount = 2;     // gles_present_images (2..MaxPresentImages)
     bool                    presentQueue = false;      // on once the presenter runs
     bool                    presentQueueWanted = false; // gles_present_queue
+    bool                    presentPace = false;       // gles_present_pace
+    bool                    directPace = false;        // gles_direct_pace
+    bool                    paceAdaptive = true;       // gles_pace_adaptive
+    uint32_t                paceUs = 31500;            // gles_pace_us
+    std::atomic<uint32_t>   targetFps{30};             // frame_rate (30, 60, 90, 120)
+    uint64_t                lastDirectSwapUs = 0;
+    int                     swapIntervalMode = -1;     // gles_swap_interval (-1 auto, 0/1/2 explicit)
     SDL_GLContext           presenterContext = nullptr;
     Thread*                 presenterThread = nullptr;
     void*                   renderSurface = nullptr;    // the render context's pbuffer (EGLSurface), or null
@@ -928,7 +1000,7 @@ struct Device::Impl
         GLuint      texture = 0, fbo = 0;
         GLsync      shown = nullptr;    // after the presenter's draw of it (presenter context), until the image is reused
     };
-    DisplayImage            displayImages[PresentImages];
+    DisplayImage            displayImages[MaxPresentImages];
     struct Queued
     {
         uint32_t    image, vblanks, frame;
@@ -946,11 +1018,13 @@ struct Device::Impl
     int                     composing = -1;             // render thread: the image being composed
     GLuint                  windowFbo = 0;              // render thread: where present() and the overlays draw
     uint32_t                acquireWaitUs = 0;          // render thread: this frame's wait in acquireImage
+    std::atomic<uint64_t>   presenterWaitUs{0};
+    std::atomic<uint32_t>   presenterWaitMaxUs{0};
     struct FrameMeta
     {
         uint32_t    frame = 0, renderUs = 0, calls = 0, triangles = 0;
     };
-    FrameMeta               frameMeta[8];               // render thread: the last frames queued, by frame % 8
+    FrameMeta               frameMeta[16];              // render thread: the last frames queued, by frame % 16
     uint32_t acquireImage();                            // render thread: wait time in us
     void queueImage(uint32_t vblanks, uint32_t frame);
     void reportDisplayed();
@@ -994,9 +1068,21 @@ struct Device::Impl
         GLuint                                  boundArray = ~0u, boundElement = ~0u;
         uint32_t                                drawIndex = 0;      // frame being drawn
         Stats                                   stats;
-        std::unordered_map<uint32_t, GLuint>    samplerObjects;     // gles_pipeline: by samplerKey
+        GLuint                                  samplerObjects[1024] = {};     // gles_pipeline: by samplerKey
         GLuint                                  samplers[render::MaxSamplers] = { ~0u, ~0u, ~0u, ~0u };
         GLuint                                  copyFramebuffers[2] = {};
+        uint32_t                                lastProgramKey = ~0u;
+        Program*                                lastProgram = nullptr;
+        uint64_t                                lastRasterBits = ~0ull;
+        uint16_t                                lastDrawViewport = 0xffff;
+        const Texture*                          lastBoundTex[render::MaxSamplers] = {};
+        uint32_t                                lastBoundSam[render::MaxSamplers] = { ~0u, ~0u, ~0u, ~0u };
+        std::unordered_map<VaoKey, GLuint, VaoKeyHash> vaos;
+        uint32_t                                vaoGeneration = 1;
+        GLuint                                  boundVao = 0;
+        std::vector<uint32_t>                   sceneOrder;
+        std::vector<SortItem>                   sortItems;
+        std::vector<uint8_t>                    batchVerts;
         // gles_split planner: the texture and sampler key it last bound per unit, and its program.
         const Texture*                          splitTextures[render::MaxSamplers] = {};
         uint32_t                                splitSamplers[render::MaxSamplers] = {};
@@ -1009,13 +1095,32 @@ struct Device::Impl
 
     // gles_pipeline (render threads; set by init, resolved by initGl).
     bool                    pipeline = false;
+    bool                    pipeSkipCopy = true;
+    bool                    pipePreResolve = true;
+    bool                    pipeBalance = true;
+    bool                    pipeDeferWait = true;
+    bool                    fastDraw = true;
+    bool                    flushFbo = false;
+    bool                    pipeDropHeavy = false;
+    int                     pipeBalChoice = 0;          // 0 unset, 1 aux draws B [mid..origSplit), 2 aux draws A [origLead..mid)
+    uint32_t                pipeOverCount = 0, pipeUnderCount = 0;
+    GLsync                  pendingAuxFence = nullptr;
+    uint32_t                pendingAuxFrame = 0;
+    uint32_t                auxUploads = 0;
     Thread*                 auxThread = nullptr;
+    Thread*                 pipeResolveThread = nullptr;
+    Mutex                   pipeResolveMutex{"gles_preresolve", false};
+    CondVar                 pipeResolveWake{"gles_preresolve_wake", pipeResolveMutex};
+    CondVar                 pipeResolveDone{"gles_preresolve_done", pipeResolveMutex};
+    std::deque<render::Frame*> pipeResolveQueue;
+    bool                    pipeResolveStop = false;
     CondVar                 auxWake{"gles_aux", lock};      // second context: a frame or stop
     CondVar                 mainDone{"gles_main_done", lock};   // the main context finished a frame (lock)
     struct Handoff
     {
         render::Frame*      frame;
         uint32_t            lead, split;    // scenes [lead, split) drawn by the second context
+        GLsync              uploadFence;    // after prepareFrame / makeVersioned uploads on the second context
         GLsync              fence;          // after them
         std::vector<GLuint> textures, renderbuffers, buffers;   // garbage the main context deletes
     };
@@ -1035,8 +1140,9 @@ struct Device::Impl
     void*                   eglAuxSurface = nullptr;
     struct
     {
-        uint32_t frames = 0, pipelined = 0, draws = 0, scenes = 0, fallbacks = 0;
-        uint64_t us = 0;
+        uint32_t frames = 0, pipelined = 0, balanced = 0, draws = 0, scenes = 0, fallbacks = 0;
+        uint64_t us = 0, resolveUs = 0, prepUs = 0, planUs = 0, waitMainUs = 0, copyTexUs = 0, drawScenesUs = 0;
+        uint64_t flushUs = 0;
     }                       auxStats;
     bool initGl();
     void shutdownGl();
@@ -1050,12 +1156,11 @@ struct Device::Impl
     void uploadTexture(Texture* t);
     void uploadLevels(Texture* t, uint32_t writes, GLenum format, GLenum type, const uint8_t* data,
                       const uint32_t offsets[6 * 16]);
-    std::vector<uint8_t>    uploadScratch;          // render thread: decoded levels
     GLuint renderbuffer(Depth* d);
     GLuint framebuffer(Texture* color, GLuint name, uint32_t face, Depth* depth, uint32_t width, uint32_t height);
     void collectGarbage(bool all = false);
     void drawFrame(render::Frame& frame);
-    void draw(const render::Frame& frame, const render::DrawCall& d);
+    void draw(const render::Frame& frame, const render::DrawCall& d, const Slot::StaticRef* staticRef = nullptr);
     void present(GLuint texture, uint32_t width, uint32_t height, float u1, float v1);
     void presentLayer(const Present& image);
     void drawKeyboard();
@@ -1071,7 +1176,8 @@ struct Device::Impl
     void setDepth(bool test, bool write, GLenum func);
     void setCull(uint8_t mode);
     void useProgram(GLuint id);
-    void bindTexture(uint32_t unit, GLenum target, GLuint name);
+    void bindTexture(uint32_t unit, GLenum target, GLuint name, bool needActive = false);
+    void bindVao(GLuint name);
     void bindArray(GLuint name);
     void bindElement(GLuint name);
     // The GL buffer holding pointer (the frame's arena or a game buffer, uploaded if stale) and the pointer's offset
@@ -1084,8 +1190,8 @@ struct Device::Impl
     // Versioned targets (gles_pipeline): the GL texture a frame samples (the newest version written up to it) and
     // the one it writes (its parity's version, first brought up to date from the other).
     GLuint sampleName(const Texture* t, uint32_t frame) const;
-    GLuint writeName(Texture* t, uint32_t frame);
-    void copyTexture(const Texture* t, GLuint from, GLuint to);
+    GLuint writeName(Texture* t, uint32_t frame, uint8_t skipCopyMask = 0);
+    void copyTexture(const Texture* t, GLuint from, GLuint to, uint8_t faceMask = 0x3f);
     void makeVersioned(Texture* t, uint32_t frame);
     GLuint samplerObject(const Texture* t, const render::Sampler& sm, bool cube);
     void bindSampler(uint32_t unit, GLuint sampler);
@@ -1094,6 +1200,9 @@ struct Device::Impl
     void deleteGarbage(const Garbage& g);
     void countMerges(const render::Frame& frame, const render::Scene& scene);
     void drawScenes(render::Frame& frame, uint32_t first, uint32_t end);
+    void resolveStaticRefs(render::Frame& frame);
+    static int pipeResolveEntry(void* self);
+    void pipeResolveRun();
     void prepareFrame(render::Frame& frame);    // every texture and depth of the frame (uploads)
     uint32_t planSplit(const render::Frame& frame, uint32_t* lead, bool* mainWritesVersioned, bool* newVersions);
     bool initAux();
@@ -1102,6 +1211,7 @@ struct Device::Impl
     void auxRun();
     void waitMain(uint32_t frame, std::unique_lock<std::mutex>& gate);
     void waitFence(GLsync fence, const char* what, uint32_t frame);
+    void consumeAuxFence();
     void logStats();
 
     // Game thread.
@@ -1308,10 +1418,10 @@ bool Device::Impl::initGl()
     }
     if (staticBuffers)
     {
-        staticBuffers = split && gl.GenVertexArrays && gl.BindVertexArray && gl.DeleteVertexArrays
+        staticBuffers = (split || pipeline) && gl.GenVertexArrays && gl.BindVertexArray && gl.DeleteVertexArrays
                      && gl.DrawElementsBaseVertex;
         logInfo("gles: gles_static %s", staticBuffers ? "on: static geometry from GL buffers through vertex arrays"
-                                                      : "needs gles_split, ES 3 vertex arrays and base vertex draws: off");
+                                                      : "needs gles_split or gles_pipeline, ES 3 vertex arrays and base vertex draws: off");
     }
     if (worldBatchTest)
         logInfo("gles: world_batch_test on: a scene's opaque static world draws of one material drawn as one "
@@ -1368,6 +1478,17 @@ void Device::Impl::shutdownGl()
         if (f.ownDepth)
             gl.DeleteRenderbuffers(1, &f.ownDepth);
     }
+    for (const auto& v : cx().vaos)
+        gl.DeleteVertexArrays(1, &v.second);
+    cx().vaos.clear();
+    for (GLuint& sm : cx().samplerObjects)
+        if (sm)
+        {
+            gl.DeleteSamplers(1, &sm);
+            sm = 0;
+        }
+    cx().lastProgram = nullptr;
+    cx().lastProgramKey = ~0u;
     if (blitProgram)
         gl.DeleteProgram(blitProgram);
     if (overlayProgram)
@@ -1486,8 +1607,10 @@ void Device::Impl::useProgram(GLuint id)
 }
 
 // Binds a texture to a unit and leaves that unit active, so texture calls that follow act on it.
-void Device::Impl::bindTexture(uint32_t unit, GLenum target, GLuint name)
+void Device::Impl::bindTexture(uint32_t unit, GLenum target, GLuint name, bool needActive)
 {
+    if (fastBind && !needActive && cx().state.textures[unit] == name && cx().state.targets[unit] == target)
+        return;
     if (cx().state.activeUnit != unit)
     {
         gl.ActiveTexture(GL_TEXTURE0 + unit);
@@ -1499,6 +1622,16 @@ void Device::Impl::bindTexture(uint32_t unit, GLenum target, GLuint name)
     gl.BindTexture(target, name);
     cx().state.textures[unit] = name;
     cx().state.targets[unit] = target;
+    cx().lastBoundTex[unit] = nullptr;
+}
+
+void Device::Impl::bindVao(GLuint name)
+{
+    if (cx().boundVao != name)
+    {
+        gl.BindVertexArray(name);
+        cx().boundVao = name;
+    }
 }
 
 void Device::Impl::bindArray(GLuint name)
@@ -1656,9 +1789,15 @@ void Device::Impl::setArrays(uint32_t mask)
 Program* Device::Impl::program(uint8_t vertexProgram, uint8_t fragmentProgram, uint32_t v)
 {
     const uint32_t key = uint32_t(vertexProgram) | uint32_t(fragmentProgram) << 8 | v << 16;
+    if (cx().lastProgramKey == key && cx().lastProgram)
+        return cx().lastProgram;
     auto it = cx().programs.find(key);
     if (it != cx().programs.end())
+    {
+        cx().lastProgramKey = key;
+        cx().lastProgram = &it->second;
         return &it->second;
+    }
     Program& p = cx().programs[key];
     const bool clip = (vertexProgram & 0x80) != 0;
     vertexProgram &= 0x7f;
@@ -1673,10 +1812,16 @@ Program* Device::Impl::program(uint8_t vertexProgram, uint8_t fragmentProgram, u
     const uint32_t start = timed ? perf::now() : 0;
     // The driver's binary from the program list, when it takes it back.
     bool fromBinary = false;
-    const auto listed = programEntries.find(key);
-    if (programBinaries && listed != programEntries.end() && !listed->second->binary.empty())
+    std::shared_ptr<const ProgramEntry> listedEntry;
     {
-        const ProgramEntry& e = *listed->second;
+        std::lock_guard<std::mutex> guard(programEntriesMutex);
+        const auto listed = programEntries.find(key);
+        if (listed != programEntries.end())
+            listedEntry = listed->second;
+    }
+    if (programBinaries && listedEntry && !listedEntry->binary.empty())
+    {
+        const ProgramEntry& e = *listedEntry;
         p.id = gl.CreateProgram();
         gl.ProgramBinary(p.id, GLenum(e.format), e.binary.data(), GLsizei(e.binary.size()));
         GLint linked = 0;
@@ -1757,10 +1902,26 @@ Program* Device::Impl::program(uint8_t vertexProgram, uint8_t fragmentProgram, u
         return l >= 0 ? l : gl.GetUniformLocation(p.id, f.name);
     };
     const render::VertexProgramInfo& vinfo = render::vertexProgram(render::VertexProgram(vertexProgram));
+    p.activeVertexCount = 0;
     for (uint32_t i = 0; i < 16; ++i)
+    {
         p.vertexFields[i] = i < vinfo.fieldCount ? location(vinfo.fields[i]) : -1;
+        if (p.vertexFields[i] >= 0)
+        {
+            const render::UniformField& f = vinfo.fields[i];
+            p.activeVertexFields[p.activeVertexCount++] = { p.vertexFields[i], uint16_t(f.offset), uint16_t(f.count) };
+        }
+    }
+    p.activeFragmentCount = 0;
     for (uint32_t i = 0; i < 8; ++i)
+    {
         p.fragmentFields[i] = i < finfo.fieldCount ? location(finfo.fields[i]) : -1;
+        if (p.fragmentFields[i] >= 0)
+        {
+            const render::UniformField& f = finfo.fields[i];
+            p.activeFragmentFields[p.activeFragmentCount++] = { p.fragmentFields[i], uint16_t(f.offset), uint16_t(f.count) };
+        }
+    }
     // uAlphaTest leads every fragment block (render.h), though the clear's field table leaves it out.
     p.pixel = gl.GetUniformLocation(p.id, "uPixel");
     useProgram(p.id);
@@ -1782,6 +1943,8 @@ Program* Device::Impl::program(uint8_t vertexProgram, uint8_t fragmentProgram, u
             gl.UniformBlockBinding(p.id, fragmentBlock, 1);
     }
     p.ok = true;
+    cx().lastProgramKey = key;
+    cx().lastProgram = &p;
     return &p;
 }
 
@@ -1836,7 +1999,10 @@ void Device::Impl::loadProgramList()
                 ++binaries;
             }
         }
-        programEntries[key] = e;
+        {
+            std::lock_guard<std::mutex> guard(programEntriesMutex);
+            programEntries[key] = e;
+        }
         ++read;
     }
     fclose(f);
@@ -1855,9 +2021,12 @@ void Device::Impl::warmPrograms()
     const uint64_t start = ticksUs();
     loadProgramList();
     std::vector<uint32_t> keys;
-    keys.reserve(programEntries.size());
-    for (const auto& e : programEntries)
-        keys.push_back(e.first);
+    {
+        std::lock_guard<std::mutex> guard(programEntriesMutex);
+        keys.reserve(programEntries.size());
+        for (const auto& e : programEntries)
+            keys.push_back(e.first);
+    }
     const uint32_t fromBinaryBefore = programsFromBinary;
     uint32_t linked = 0;
     for (uint32_t key : keys)
@@ -1908,8 +2077,11 @@ void Device::Impl::keepProgram(uint32_t key, GLuint id)
             }
         }
     }
-    programEntries[key] = e;
-    programListDirty = true;
+    {
+        std::lock_guard<std::mutex> guard(programEntriesMutex);
+        programEntries[key] = e;
+        programListDirty = true;
+    }
 }
 
 // The list written whole (a new file, then renamed over the old one) by a writer thread, or by this one with wait.
@@ -1920,9 +2092,12 @@ void Device::Impl::saveProgramList(bool wait)
     programListDirty = false;
     programListSavedUs = ticksUs();
     std::vector<std::shared_ptr<const ProgramEntry>> entries;
-    entries.reserve(programEntries.size());
-    for (const auto& e : programEntries)
-        entries.push_back(e.second);
+    {
+        std::lock_guard<std::mutex> guard(programEntriesMutex);
+        entries.reserve(programEntries.size());
+        for (const auto& e : programEntries)
+            entries.push_back(e.second);
+    }
     const std::string path = programListPath, stamp = programListStamp;
     auto write = [this, path, stamp, entries]() {
         std::lock_guard<std::mutex> guard(programWriteMutex);
@@ -1969,7 +2144,7 @@ void Device::Impl::prepareTexture(Texture* t)
         gl.GenTextures(1, &t->name);
         if (d.target)
         {
-            bindTexture(0, target, t->name);
+            bindTexture(0, target, t->name, true);
             if (d.cube)
                 for (GLenum face = 0; face < 6; ++face)
                     gl.TexImage2D(GL_TEXTURE_CUBE_MAP_POSITIVE_X + face, 0, GL_RGBA, d.width, d.height, 0, GL_RGBA,
@@ -1986,6 +2161,8 @@ void Device::Impl::prepareTexture(Texture* t)
             t->applied = render::Sampler{ render::AddressClamp, render::AddressClamp, 3, render::MipNone };
             t->format = GL_RGBA;
             t->type = GL_UNSIGNED_BYTE;
+            if (current == &auxCtx)
+                ++auxUploads;
         }
     }
     if (!d.target && t->writes.load(std::memory_order_acquire) != t->uploaded)
@@ -2083,6 +2260,7 @@ void Device::Impl::uploadTexture(Texture* t)
     const bool timed = perf::timed();
     const uint32_t start = timed ? perf::now() : 0;
     uint32_t offsets[6 * 16];
+    static thread_local std::vector<uint8_t> uploadScratch;
     decodeTexture(t, type, uploadScratch, offsets);
     uploadLevels(t, writes, format, type, uploadScratch.data(), offsets);
     if (timed)
@@ -2096,7 +2274,7 @@ void Device::Impl::uploadLevels(Texture* t, uint32_t writes, GLenum format, GLen
     const render::TextureDesc& d = t->desc;
     const GLenum target = d.cube ? GL_TEXTURE_CUBE_MAP : GL_TEXTURE_2D;
     const bool respecify = t->format != format || t->type != type;
-    bindTexture(0, target, t->name);
+    bindTexture(0, target, t->name, true);
     const uint32_t faces = d.cube ? 6 : 1;
     for (uint32_t face = 0; face < faces; ++face)
     {
@@ -2111,6 +2289,8 @@ void Device::Impl::uploadLevels(Texture* t, uint32_t writes, GLenum format, GLen
                 gl.TexSubImage2D(image, GLint(level), 0, 0, GLsizei(w), GLsizei(h), format, type, pixels);
         }
     }
+    if (current == &auxCtx)
+        ++auxUploads;
     if (respecify)
     {
         // A partial chain: ES 3 limits sampling to its levels; ES 2 samples it without mipmaps (draw()).
@@ -2136,13 +2316,14 @@ void Device::Impl::uploadLevels(Texture* t, uint32_t writes, GLenum format, GLen
 
 GLuint Device::Impl::renderbuffer(Depth* d)
 {
-    if (!d->name)
+    GLuint& rb = (pipeline && current == &auxCtx) ? d->auxName : d->name;
+    if (!rb)
     {
-        gl.GenRenderbuffers(1, &d->name);
-        gl.BindRenderbuffer(GL_RENDERBUFFER, d->name);
+        gl.GenRenderbuffers(1, &rb);
+        gl.BindRenderbuffer(GL_RENDERBUFFER, rb);
         gl.RenderbufferStorage(GL_RENDERBUFFER, depth24 ? Depth24 : GL_DEPTH_COMPONENT16, d->width, d->height);
     }
-    return d->name;
+    return rb;
 }
 
 // The framebuffer of a colour target (a cube face) and a depth, made at first use. A depth of another size than the
@@ -2197,12 +2378,34 @@ Device::Impl::Garbage Device::Impl::takeGarbage()
 // objects are deleted, as names are reused.
 void Device::Impl::purgeGarbage(const Garbage& g)
 {
-    for (GLuint name : g.buffers)
+    if (!g.buffers.empty())
     {
-        if (cx().boundArray == name)
-            bindArray(0);
-        if (cx().boundElement == name)
-            bindElement(0);
+        bindVao(0);
+        for (GLuint name : g.buffers)
+        {
+            if (cx().boundArray == name)
+                bindArray(0);
+            if (cx().boundElement == name)
+                bindElement(0);
+        }
+        if (!cx().vaos.empty())
+        {
+            const std::unordered_set<GLuint> dead(g.buffers.begin(), g.buffers.end());
+            for (auto it = cx().vaos.begin(); it != cx().vaos.end();)
+            {
+                const bool gone = dead.count(it->first.vb) || (it->first.ib && dead.count(it->first.ib));
+                if (gone)
+                {
+                    gl.DeleteVertexArrays(1, &it->second);
+                    it = cx().vaos.erase(it);
+                    ++cx().vaoGeneration;
+                }
+                else
+                {
+                    ++it;
+                }
+            }
+        }
     }
     if (g.textures.empty() && g.renderbuffers.empty())
         return;
@@ -2233,23 +2436,6 @@ void Device::Impl::purgeGarbage(const Garbage& g)
 
 void Device::Impl::deleteGarbage(const Garbage& g)
 {
-    if (!g.buffers.empty() && !vaos.empty())
-    {
-        const std::unordered_set<GLuint> dead(g.buffers.begin(), g.buffers.end());
-        for (auto it = vaos.begin(); it != vaos.end();)
-        {
-            const bool gone = dead.count(it->first.vb) || (it->first.ib && dead.count(it->first.ib));
-            if (gone)
-            {
-                gl.DeleteVertexArrays(1, &it->second);
-                it = vaos.erase(it);
-            }
-            else
-            {
-                ++it;
-            }
-        }
-    }
     if (!g.buffers.empty())
         gl.DeleteBuffers(GLsizei(g.buffers.size()), g.buffers.data());
     if (!g.textures.empty())
@@ -2432,6 +2618,7 @@ bool Device::Impl::earlyStep(uint64_t untilUs, bool any)
         return false;
     const uint64_t start = ticksUs();
     bool made = false;
+    bool madeBuffer = false;
     if (isBuffer)
     {
         Buffer* b = static_cast<Buffer*>(object);
@@ -2440,8 +2627,8 @@ bool Device::Impl::earlyStep(uint64_t untilUs, bool any)
         if (staticBuffers && writes <= 1 && (!b->name || b->uploaded != writes))
         {
             staticUpload(b);
-            ++earlyStats.buffers;
             made = true;
+            madeBuffer = true;
         }
     }
     else
@@ -2450,7 +2637,6 @@ bool Device::Impl::earlyStep(uint64_t untilUs, bool any)
         if (!t->name || t->writes.load(std::memory_order_acquire) != t->uploaded)
         {
             prepareTexture(t);
-            ++earlyStats.textures;
             made = true;
         }
     }
@@ -2458,16 +2644,20 @@ bool Device::Impl::earlyStep(uint64_t untilUs, bool any)
     {
         std::lock_guard<std::mutex> guard(earlyMutex);
         earlyBusy = nullptr;
+        if (made)
+        {
+            if (madeBuffer)
+                ++earlyStats.buffers;
+            else
+                ++earlyStats.textures;
+            earlyStats.bytes += bytes;
+            earlyStats.uploadUs += us;
+            earlyStats.maxUs = std::max(earlyStats.maxUs, uint32_t(us));
+            if (bytes >= 4096)
+                earlyUsPerByte = earlyUsPerByte * 0.875 + 0.125 * (double(us) / double(bytes));
+        }
     }
     earlyIdle.notify_all();
-    if (made)
-    {
-        earlyStats.bytes += bytes;
-        earlyStats.uploadUs += us;
-        earlyStats.maxUs = std::max(earlyStats.maxUs, uint32_t(us));
-        if (bytes >= 4096)
-            earlyUsPerByte = earlyUsPerByte * 0.875 + 0.125 * (double(us) / double(bytes));
-    }
     return true;
 }
 
@@ -2484,22 +2674,24 @@ uint32_t Device::Impl::earlyWork(uint64_t untilUs, bool idle)
 void Device::Impl::slackWork(uint32_t workUs, uint32_t vblanks)
 {
     recentWorkUs[recentWorkAt++ % 16] = workUs;
-    if (!early && !spreadDeletes)
+    const bool mainEarly = early && !pipeline;
+    if (!mainEarly && !spreadDeletes)
         return;
-    if (!(early && earlyCount.load(std::memory_order_relaxed)) && !(spreadDeletes && backlog.size()))
+    if (!(mainEarly && earlyCount.load(std::memory_order_relaxed)) && !(spreadDeletes && backlog.size()))
         return;
     uint32_t longest = 0;
     for (uint32_t w : recentWorkUs)
         longest = std::max(longest, w);
     const uint32_t MarginUs = 5000, MaxSlackUs = 6000;
-    const uint32_t period = refreshUs * std::max(1u, vblanks);
+    const uint32_t targetPeriod = 1000000u / std::max(30u, targetFps.load(std::memory_order_relaxed));
+    const uint32_t period = std::min(refreshUs * std::max(1u, vblanks), targetPeriod);
     if (period <= longest + MarginUs)
         return;
     const uint64_t start = ticksUs();
     const uint64_t until = start + std::min(MaxSlackUs, period - longest - MarginUs);
     if (spreadDeletes)
         deleteBacklog(until, false);
-    if (early)
+    if (mainEarly)
         earlyWork(until, false);
     const uint64_t us = ticksUs() - start;
     ++earlyStats.slackRounds;
@@ -2510,7 +2702,7 @@ void Device::Impl::slackWork(uint32_t workUs, uint32_t vblanks)
 
 // ---- Render thread: frames -----------------------------------------------------------------------------------------
 
-void Device::Impl::draw(const render::Frame& frame, const render::DrawCall& d)
+void Device::Impl::draw(const render::Frame& frame, const render::DrawCall& d, const Slot::StaticRef* staticRef)
 {
     const render::DrawState& s = d.state;
     const uint32_t v = variant(s);
@@ -2557,20 +2749,62 @@ void Device::Impl::draw(const render::Frame& frame, const render::DrawCall& d)
         const float* c = vertexOverride ? vertexOverride : frame.constants + d.vertexConstants;
         if (p->vertexValues.size() < vinfo.constantFloats)
             p->vertexValues.assign(vinfo.constantFloats, NAN);
-        for (uint32_t i = 0; i < vinfo.fieldCount && i < 16; ++i)
+        if (fastDraw)
         {
-            const render::UniformField& f = vinfo.fields[i];
-            if (p->vertexFields[i] < 0)
-                continue;
-            float* shadow = &p->vertexValues[f.offset];
-            if (memcmp(shadow, c + f.offset, f.count * sizeof(float)) == 0)
+            for (uint32_t i = 0; i < p->activeVertexCount; ++i)
             {
-                ++cx().stats.uniformSkips;
-                continue;
+                const Program::ActiveField& f = p->activeVertexFields[i];
+                float* shadow = &p->vertexValues[f.offset];
+                const float* src = c + f.offset;
+                if (f.count == 4)
+                {
+                    if (memcmp(shadow, src, 16) == 0)
+                    {
+                        ++cx().stats.uniformSkips;
+                        continue;
+                    }
+                    memcpy(shadow, src, 16);
+                }
+                else if (f.count == 16)
+                {
+                    if (memcmp(shadow, src, 64) == 0)
+                    {
+                        ++cx().stats.uniformSkips;
+                        continue;
+                    }
+                    memcpy(shadow, src, 64);
+                }
+                else
+                {
+                    const size_t bytes = size_t(f.count) * sizeof(float);
+                    if (memcmp(shadow, src, bytes) == 0)
+                    {
+                        ++cx().stats.uniformSkips;
+                        continue;
+                    }
+                    memcpy(shadow, src, bytes);
+                }
+                ++cx().stats.uniformCalls;
+                gl.Uniform4fv(f.loc, f.count / 4, src);
             }
-            memcpy(shadow, c + f.offset, f.count * sizeof(float));
-            ++cx().stats.uniformCalls;
-            gl.Uniform4fv(p->vertexFields[i], f.count / 4, c + f.offset);
+        }
+        else
+        {
+            for (uint32_t i = 0; i < vinfo.fieldCount && i < 16; ++i)
+            {
+                const render::UniformField& f = vinfo.fields[i];
+                if (p->vertexFields[i] < 0)
+                    continue;
+                float* shadow = &p->vertexValues[f.offset];
+                if (memcmp(shadow, c + f.offset, f.count * sizeof(float)) == 0)
+                {
+                    ++cx().stats.uniformSkips;
+                    continue;
+                }
+                memcpy(shadow, c + f.offset, f.count * sizeof(float));
+                ++cx().stats.uniformCalls;
+                gl.Uniform4fv(p->vertexFields[i], f.count / 4, c + f.offset);
+            }
         }
         p->vertexConstants = vertexOverride ? ~0u : d.vertexConstants;
     }
@@ -2579,108 +2813,241 @@ void Device::Impl::draw(const render::Frame& frame, const render::DrawCall& d)
         const float* c = frame.constants + d.fragmentConstants;
         if (p->fragmentValues.size() < finfo.constantFloats)
             p->fragmentValues.assign(finfo.constantFloats, NAN);
-        for (uint32_t i = 0; i < finfo.fieldCount && i < 8; ++i)
+        if (fastDraw)
         {
-            const render::UniformField& f = finfo.fields[i];
-            if (p->fragmentFields[i] < 0)
-                continue;
-            float* shadow = &p->fragmentValues[f.offset];
-            if (memcmp(shadow, c + f.offset, f.count * sizeof(float)) == 0)
+            for (uint32_t i = 0; i < p->activeFragmentCount; ++i)
             {
-                ++cx().stats.uniformSkips;
-                continue;
+                const Program::ActiveField& f = p->activeFragmentFields[i];
+                float* shadow = &p->fragmentValues[f.offset];
+                const float* src = c + f.offset;
+                if (f.count == 4)
+                {
+                    if (memcmp(shadow, src, 16) == 0)
+                    {
+                        ++cx().stats.uniformSkips;
+                        continue;
+                    }
+                    memcpy(shadow, src, 16);
+                }
+                else if (f.count == 16)
+                {
+                    if (memcmp(shadow, src, 64) == 0)
+                    {
+                        ++cx().stats.uniformSkips;
+                        continue;
+                    }
+                    memcpy(shadow, src, 64);
+                }
+                else
+                {
+                    const size_t bytes = size_t(f.count) * sizeof(float);
+                    if (memcmp(shadow, src, bytes) == 0)
+                    {
+                        ++cx().stats.uniformSkips;
+                        continue;
+                    }
+                    memcpy(shadow, src, bytes);
+                }
+                ++cx().stats.uniformCalls;
+                gl.Uniform4fv(f.loc, f.count / 4, src);
             }
-            memcpy(shadow, c + f.offset, f.count * sizeof(float));
-            ++cx().stats.uniformCalls;
-            gl.Uniform4fv(p->fragmentFields[i], f.count / 4, c + f.offset);
+        }
+        else
+        {
+            for (uint32_t i = 0; i < finfo.fieldCount && i < 8; ++i)
+            {
+                const render::UniformField& f = finfo.fields[i];
+                if (p->fragmentFields[i] < 0)
+                    continue;
+                float* shadow = &p->fragmentValues[f.offset];
+                if (memcmp(shadow, c + f.offset, f.count * sizeof(float)) == 0)
+                {
+                    ++cx().stats.uniformSkips;
+                    continue;
+                }
+                memcpy(shadow, c + f.offset, f.count * sizeof(float));
+                ++cx().stats.uniformCalls;
+                gl.Uniform4fv(p->fragmentFields[i], f.count / 4, c + f.offset);
+            }
         }
         p->fragmentConstants = d.fragmentConstants;
     }
 
     // Viewport: the Direct3D rectangle as it is (rows are Direct3D rows), depth range, half-pixel offset.
-    const render::Viewport& vp = frame.viewports[d.viewport];
-    const GLint vw = GLint(vp.width + 0.5f), vh = GLint(vp.height + 0.5f);
-    setViewport(GLint(vp.x + 0.5f), GLint(vp.y + 0.5f), vw, vh);
-    if (cx().state.depthRange[0] != vp.minZ || cx().state.depthRange[1] != vp.maxZ)
+    if (!fastDraw || d.viewport != cx().lastDrawViewport || p->viewport != d.viewport)
     {
-        gl.DepthRangef(vp.minZ, vp.maxZ);
-        cx().state.depthRange[0] = vp.minZ;
-        cx().state.depthRange[1] = vp.maxZ;
-    }
-    if (p->viewport != d.viewport && p->pixel >= 0)
-    {
-        gl.Uniform2f(p->pixel, vw > 0 ? 1.0f / float(vw) : 0.0f, vh > 0 ? 1.0f / float(vh) : 0.0f);
-        p->viewport = d.viewport;
+        const render::Viewport& vp = frame.viewports[d.viewport];
+        const GLint vw = GLint(vp.width + 0.5f), vh = GLint(vp.height + 0.5f);
+        setViewport(GLint(vp.x + 0.5f), GLint(vp.y + 0.5f), vw, vh);
+        if (cx().state.depthRange[0] != vp.minZ || cx().state.depthRange[1] != vp.maxZ)
+        {
+            gl.DepthRangef(vp.minZ, vp.maxZ);
+            cx().state.depthRange[0] = vp.minZ;
+            cx().state.depthRange[1] = vp.maxZ;
+        }
+        if (p->viewport != d.viewport && p->pixel >= 0)
+        {
+            gl.Uniform2f(p->pixel, vw > 0 ? 1.0f / float(vw) : 0.0f, vh > 0 ? 1.0f / float(vh) : 0.0f);
+            p->viewport = d.viewport;
+        }
+        cx().lastDrawViewport = d.viewport;
     }
 
     // Textures (uploads first: they bind on unit 0) and their sampler modes.
-    Texture* textures[render::MaxSamplers] = {};
     const uint32_t samplers = std::min<uint32_t>(finfo.samplers, render::MaxSamplers);
-    for (uint32_t i = 0; i < samplers; ++i)
+    if (pipeline)
     {
-        const bool cube = gles::cubeSampler(render::FragmentProgram(s.fragmentProgram), i);
-        Texture* t = const_cast<Texture*>(static_cast<const Texture*>(s.textures[i]));
-        textures[i] = t && t->desc.cube == cube ? t : nullptr;
-        // With the pipeline the second context uploads every texture of the frame first (prepareFrame).
-        if (textures[i] && !pipeline)
-            prepareTexture(textures[i]);
-    }
-    for (uint32_t i = 0; i < samplers; ++i)
-    {
-        const bool cube = gles::cubeSampler(render::FragmentProgram(s.fragmentProgram), i);
-        Texture* t = textures[i];
-        if (!t)
+        for (uint32_t i = 0; i < samplers; ++i)
         {
-            bindTexture(i, cube ? GL_TEXTURE_CUBE_MAP : GL_TEXTURE_2D, cube ? blackCube : black->name);
-            if (pipeline)
+            const bool cube = gles::cubeSampler(render::FragmentProgram(s.fragmentProgram), i);
+            Texture* t = const_cast<Texture*>(static_cast<const Texture*>(s.textures[i]));
+            const render::Sampler& sm = s.samplers[i];
+            const uint32_t smBits = uint32_t(sm.addressU) | (uint32_t(sm.addressV) << 8)
+                                  | (uint32_t(sm.filter) << 16) | (uint32_t(sm.mip) << 24)
+                                  | (uint32_t(cube) << 31);
+            if (fastDraw && t && !t->desc.target && t->desc.cube == cube
+                && cx().lastBoundTex[i] == t && cx().lastBoundSam[i] == smBits)
+                continue;
+            if (!t || t->desc.cube != cube)
+            {
+                bindTexture(i, cube ? GL_TEXTURE_CUBE_MAP : GL_TEXTURE_2D, cube ? blackCube : black->name);
                 bindSampler(i, 0);
-            continue;
-        }
-        const GLenum target = cube ? GL_TEXTURE_CUBE_MAP : GL_TEXTURE_2D;
-        bindTexture(i, target, pipeline ? sampleName(t, cx().drawIndex) : t->name);
-        const render::Sampler& sm = s.samplers[i];
-        if (pipeline)
-        {
-            // Sampling state in sampler objects: a texture's own parameters would race between the contexts.
+                cx().lastBoundTex[i] = nullptr;
+                continue;
+            }
+            if (current == &mainCtx && pendingAuxFence && t->desc.target && t->versioned.load(std::memory_order_relaxed))
+                consumeAuxFence();
+            const uint32_t sampleIdx = (current == &auxCtx && t->mainOwned.load(std::memory_order_relaxed))
+                                     ? (cx().drawIndex > 3 ? cx().drawIndex - 3 : 0) : cx().drawIndex;
+            bindTexture(i, cube ? GL_TEXTURE_CUBE_MAP : GL_TEXTURE_2D, sampleName(t, sampleIdx));
             bindSampler(i, samplerObject(t, sm, cube));
-            continue;
+            if (!t->desc.target)
+            {
+                cx().lastBoundTex[i] = t;
+                cx().lastBoundSam[i] = smBits;
+            }
+            else
+            {
+                cx().lastBoundTex[i] = nullptr;
+            }
         }
-        if (memcmp(&sm, &t->applied, sizeof(sm)) == 0)
-            continue;
-        const bool pow2 = es3 || (powerOfTwo(t->desc.width) && powerOfTwo(t->desc.height));
-        const auto wrap = [pow2, cube](uint8_t a) -> GLint {
-            return cube || !pow2 || a == render::AddressClamp ? GL_CLAMP_TO_EDGE
-                 : a == render::AddressMirror ? GL_MIRRORED_REPEAT : GL_REPEAT;
-        };
-        const bool mips = t->desc.levels > 1 && sm.mip != render::MipNone && (es3 || t->mipComplete) && pow2;
-        const bool linear = (sm.filter & 1) != 0;
-        const GLint minFilter = !mips ? (linear ? GL_LINEAR : GL_NEAREST)
-                              : sm.mip == render::MipLinear ? (linear ? GL_LINEAR_MIPMAP_LINEAR : GL_NEAREST_MIPMAP_LINEAR)
-                                                            : (linear ? GL_LINEAR_MIPMAP_NEAREST : GL_NEAREST_MIPMAP_NEAREST);
-        ++cx().stats.samplerSets;
-        gl.TexParameteri(target, GL_TEXTURE_WRAP_S, wrap(sm.addressU));
-        gl.TexParameteri(target, GL_TEXTURE_WRAP_T, wrap(sm.addressV));
-        gl.TexParameteri(target, GL_TEXTURE_MIN_FILTER, minFilter);
-        gl.TexParameteri(target, GL_TEXTURE_MAG_FILTER, (sm.filter & 2) ? GL_LINEAR : GL_NEAREST);
-        t->applied = sm;
+    }
+    else
+    {
+        Texture* textures[render::MaxSamplers] = {};
+        for (uint32_t i = 0; i < samplers; ++i)
+        {
+            const bool cube = gles::cubeSampler(render::FragmentProgram(s.fragmentProgram), i);
+            Texture* t = const_cast<Texture*>(static_cast<const Texture*>(s.textures[i]));
+            textures[i] = t && t->desc.cube == cube ? t : nullptr;
+            if (textures[i])
+                prepareTexture(textures[i]);
+        }
+        for (uint32_t i = 0; i < samplers; ++i)
+        {
+            const bool cube = gles::cubeSampler(render::FragmentProgram(s.fragmentProgram), i);
+            Texture* t = textures[i];
+            if (!t)
+            {
+                bindTexture(i, cube ? GL_TEXTURE_CUBE_MAP : GL_TEXTURE_2D, cube ? blackCube : black->name);
+                continue;
+            }
+            const GLenum target = cube ? GL_TEXTURE_CUBE_MAP : GL_TEXTURE_2D;
+            bindTexture(i, target, t->name);
+            const render::Sampler& sm = s.samplers[i];
+            if (memcmp(&sm, &t->applied, sizeof(sm)) == 0)
+                continue;
+            const bool pow2 = es3 || (powerOfTwo(t->desc.width) && powerOfTwo(t->desc.height));
+            const auto wrap = [pow2, cube](uint8_t a) -> GLint {
+                return cube || !pow2 || a == render::AddressClamp ? GL_CLAMP_TO_EDGE
+                     : a == render::AddressMirror ? GL_MIRRORED_REPEAT : GL_REPEAT;
+            };
+            const bool mips = t->desc.levels > 1 && sm.mip != render::MipNone && (es3 || t->mipComplete) && pow2;
+            const bool linear = (sm.filter & 1) != 0;
+            const GLint minFilter = !mips ? (linear ? GL_LINEAR : GL_NEAREST)
+                                  : sm.mip == render::MipLinear ? (linear ? GL_LINEAR_MIPMAP_LINEAR : GL_NEAREST_MIPMAP_LINEAR)
+                                                                : (linear ? GL_LINEAR_MIPMAP_NEAREST : GL_NEAREST_MIPMAP_NEAREST);
+            ++cx().stats.samplerSets;
+            gl.TexParameteri(target, GL_TEXTURE_WRAP_S, wrap(sm.addressU));
+            gl.TexParameteri(target, GL_TEXTURE_WRAP_T, wrap(sm.addressV));
+            gl.TexParameteri(target, GL_TEXTURE_MIN_FILTER, minFilter);
+            gl.TexParameteri(target, GL_TEXTURE_MAG_FILTER, (sm.filter & 2) ? GL_LINEAR : GL_NEAREST);
+            t->applied = sm;
+        }
     }
 
     // Blending (BOTHSRCALPHA and BOTHINVSRCALPHA as their pairs), colour mask, depth, culling.
-    uint8_t src = s.srcBlend, dst = s.dstBlend;
-    if (src == 12 || src == 13)
+    const uint64_t rasterBits = uint64_t(s.blendEnable != 0)
+        | (uint64_t(s.srcBlend) << 8) | (uint64_t(s.dstBlend) << 16)
+        | (uint64_t(s.colorMask & 0xf) << 24)
+        | (uint64_t(s.depthEnable != 0) << 32) | (uint64_t(s.depthEnable && s.depthWrite) << 33)
+        | (uint64_t(s.depthFunc) << 40) | (uint64_t(s.cullMode) << 48);
+    if (!fastDraw || rasterBits != cx().lastRasterBits)
     {
-        dst = src == 12 ? 6 : 5;
-        src = src == 12 ? 5 : 6;
+        uint8_t src = s.srcBlend, dst = s.dstBlend;
+        if (src == 12 || src == 13)
+        {
+            dst = src == 12 ? 6 : 5;
+            src = src == 12 ? 5 : 6;
+        }
+        const GLenum colorSrc = blendFactor(src), colorDst = blendFactor(dst);
+        setBlend(s.blendEnable != 0, colorSrc, colorDst, alphaFactor(colorSrc), alphaFactor(colorDst));
+        setColorMask(s.colorMask & 0xf);
+        const GLenum func = s.depthFunc >= 1 && s.depthFunc <= 8 ? GL_NEVER + (s.depthFunc - 1u) : GL_ALWAYS;
+        setDepth(s.depthEnable != 0, s.depthEnable && s.depthWrite, func);
+        setCull(s.cullMode);
+        cx().lastRasterBits = rasterBits;
     }
-    const GLenum colorSrc = blendFactor(src), colorDst = blendFactor(dst);
-    setBlend(s.blendEnable != 0, colorSrc, colorDst, alphaFactor(colorSrc), alphaFactor(colorDst));
-    setColorMask(s.colorMask & 0xf);
-    const GLenum func = s.depthFunc >= 1 && s.depthFunc <= 8 ? GL_NEVER + (s.depthFunc - 1u) : GL_ALWAYS;
-    setDepth(s.depthEnable != 0, s.depthEnable && s.depthWrite, func);
-    setCull(s.cullMode);
 
     // Vertex inputs: the layout's elements for the usages the program reads, (0, 0, 0, 1) for missing ones.
     const render::VertexLayout& layout = render::layout(s.layout);
+    if (staticRef && staticRef->vb && !bakedBuffer && !clipPositions)
+    {
+        uint32_t arrays;
+        if (p->lastLayout == s.layout)
+        {
+            arrays = p->lastLayoutArrays;
+        }
+        else
+        {
+            arrays = 0;
+            for (uint32_t i = 0; i < layout.count; ++i)
+            {
+                const render::VertexElement& e = layout.elements[i];
+                if (e.usage < render::UsageCount && (p->attributes & (1u << e.usage)))
+                    arrays |= 1u << e.usage;
+            }
+            p->lastLayout = s.layout;
+            p->lastLayoutArrays = uint16_t(arrays);
+        }
+        const uint32_t missing = (p->attributes & ~arrays) & ~cx().genericSet;
+        if (missing)
+        {
+            for (uint32_t u = 0; missing >> u; ++u)
+                if (missing & (1u << u))
+                {
+                    gl.VertexAttrib4f(u, 0.0f, 0.0f, 0.0f, 1.0f);
+                    cx().genericSet |= 1u << u;
+                }
+        }
+        const GLuint vao = vaoFor(staticRef->vb, staticRef->ib, s.layout, arrays);
+        if (vao)
+        {
+            bindVao(vao);
+            const uint64_t start = statsOn ? ticksUs() : 0;
+            if (staticRef->ib)
+                gl.DrawElementsBaseVertex(primitiveMode(s.primitive), GLsizei(d.count), GL_UNSIGNED_SHORT,
+                                          reinterpret_cast<const void*>(uintptr_t(staticRef->ibOff)),
+                                          GLint(staticRef->vbOff / layout.stride));
+            else
+                gl.DrawArrays(primitiveMode(s.primitive), GLint(staticRef->vbOff / layout.stride), GLsizei(d.count));
+            if (statsOn)
+                cx().stats.drawCallUs += ticksUs() - start;
+            ++cx().stats.draws;
+            return;
+        }
+    }
+    bindVao(0);
     // In a GL buffer the pointers are offsets in it (gles_vbo), else client memory.
     uintptr_t vertexOffset = 0;
     const GLuint vertexBuffer = bakedBuffer ? bakedBuffer : vbo ? bufferOf(d.vertices, &vertexOffset) : 0;
@@ -2995,14 +3362,21 @@ void Device::Impl::forgetState(Ctx& c)
         c.splitTextures[u] = reinterpret_cast<const Texture*>(~uintptr_t(0));
         c.splitSamplers[u] = ~1u;
         c.samplers[u] = ~0u;
+        c.lastBoundTex[u] = nullptr;
+        c.lastBoundSam[u] = ~0u;
     }
     c.state.activeUnit = ~0u;
     c.state.arrays = 0;             // the replay starts with every array disabled
+    c.boundVao = ~0u;
     c.boundArray = c.boundElement = ~0u;
     for (Input& in : c.inputs)
         in = Input{};
     c.genericSet = 0;
     c.splitProgram = nullptr;
+    c.lastProgramKey = ~0u;
+    c.lastProgram = nullptr;
+    c.lastRasterBits = ~0ull;
+    c.lastDrawViewport = 0xffff;
 }
 
 int Device::Impl::splitEntry(void* self)
@@ -3152,11 +3526,226 @@ static inline void commitSplit(SplitStream& stream, std::atomic<bool>& waiting, 
     }
 }
 
+// Stable-sort maximal contiguous opaque depth-writing runs within a scene by state/buffers/texture
+// to cut program/VAO/texture switching while preserving exact depth and alpha-blended order.
+void Device::Impl::sortSceneOpaque(const render::Frame& frame, const render::Scene& scene, bool depth,
+                                   std::vector<uint32_t>& order, std::vector<SortItem>& items,
+                                   const Slot::StaticRef* staticRefs)
+{
+    if (!sortOpaque || !depth || order.size() < 4)
+        return;
+    const uintptr_t arenaBase = uintptr_t(frame.vertices);
+    const uintptr_t arenaEnd = arenaBase + frame.vertexCapacity;
+    const auto inArena = [arenaBase, arenaEnd](const void* p) {
+        const uintptr_t at = uintptr_t(p);
+        return at >= arenaBase && at < arenaEnd;
+    };
+    const uint32_t total = uint32_t(order.size());
+    uint32_t k = 0;
+    while (k < total)
+    {
+        const render::DrawCall& dk = frame.draws[scene.firstDraw + order[k]];
+        if (dk.state.blendEnable || !dk.state.depthEnable || !dk.state.depthWrite)
+        {
+            ++k;
+            continue;
+        }
+        uint32_t rEnd = k + 1;
+        while (rEnd < total)
+        {
+            const render::DrawCall& dr = frame.draws[scene.firstDraw + order[rEnd]];
+            if (dr.state.blendEnable || !dr.state.depthEnable || !dr.state.depthWrite)
+                break;
+            ++rEnd;
+        }
+        if (rEnd - k >= 2)
+        {
+            const uint32_t runCount = rEnd - k;
+            items.resize(runCount);
+            const auto fillItem = [&](uint32_t r, const void* vbPtr, const void* ibPtr, uint32_t ibOff) {
+                const uint32_t idx = order[k + r];
+                const render::DrawCall& dr = frame.draws[scene.firstDraw + idx];
+                const render::DrawState& s = dr.state;
+                const uint32_t prog = uint32_t(s.vertexProgram) | uint32_t(s.fragmentProgram) << 8 | variant(s) << 16;
+                SortItem& item = items[r];
+                item.idx = idx;
+                item.ibOff = ibOff;
+                item.key1 = (uint64_t(prog) << 40) | (uint64_t(s.layout) << 32)
+                          | (uint64_t(s.cullMode) << 24) | (uint64_t(s.depthFunc) << 16)
+                          | uint64_t(dr.viewport);
+                item.key2 = uint64_t(uintptr_t(s.textures[0]));
+                item.vb = vbPtr;
+                item.ib = ibPtr;
+            };
+            if (staticRefs)
+            {
+                for (uint32_t r = 0; r < runCount; ++r)
+                {
+                    const Slot::StaticRef& sr = staticRefs[scene.firstDraw + order[k + r]];
+                    fillItem(r, sr.vb, sr.ib, sr.ibOff);
+                }
+            }
+            else
+            {
+                LwLockGuard guard(buffersLock);
+                const auto findBuf = [this](const void* pointer) -> const void* {
+                    const uintptr_t at = uintptr_t(pointer);
+                    auto it = buffers.upper_bound(at);
+                    if (it == buffers.begin())
+                        return nullptr;
+                    --it;
+                    const Buffer* b = it->second;
+                    return (at < it->first + b->size && b->writes.load(std::memory_order_relaxed) <= 1) ? b : nullptr;
+                };
+                for (uint32_t r = 0; r < runCount; ++r)
+                {
+                    const render::DrawCall& dr = frame.draws[scene.firstDraw + order[k + r]];
+                    fillItem(r, inArena(dr.vertices) ? nullptr : findBuf(dr.vertices),
+                             (dr.indices && !inArena(dr.indices)) ? findBuf(dr.indices) : nullptr, 0);
+                }
+            }
+            std::stable_sort(items.begin(), items.end(),
+                             [&frame, &scene](const SortItem& a, const SortItem& b) {
+                if (a.key1 != b.key1) return a.key1 < b.key1;
+                if (a.vb != b.vb) return a.vb < b.vb;
+                if (a.ib != b.ib) return a.ib < b.ib;
+                if (a.key2 != b.key2) return a.key2 < b.key2;
+                const render::DrawCall& da = frame.draws[scene.firstDraw + a.idx];
+                const render::DrawCall& db = frame.draws[scene.firstDraw + b.idx];
+                if (da.state.textures[1] != db.state.textures[1])
+                    return da.state.textures[1] < db.state.textures[1];
+                if (da.vertexConstants != db.vertexConstants)
+                    return da.vertexConstants < db.vertexConstants;
+                if (da.fragmentConstants != db.fragmentConstants)
+                    return da.fragmentConstants < db.fragmentConstants;
+                return a.ibOff < b.ibOff;
+            });
+            for (uint32_t r = 0; r < runCount; ++r)
+                order[k + r] = items[r].idx;
+            if (statsOn && split)
+                ++splitStats.sortedOpaqueRuns;
+        }
+        k = rEnd;
+    }
+}
+
+// Merge consecutive non-indexed arena draws (e.g. 2D HUD/font quads, strips, fans) with identical state,
+// viewport, and shader constants into a single GL_TRIANGLES draw; returns merged draw count (0 if < 2).
+uint32_t Device::Impl::mergeSceneBatch2d(const render::Frame& frame, const render::Scene& scene,
+                                         const std::vector<uint32_t>& order, uint32_t startIdx,
+                                         std::vector<uint8_t>& verts, size_t& used, render::DrawCall* mergedOut)
+{
+    if (!batch2d)
+        return 0;
+    const render::DrawCall& d = frame.draws[scene.firstDraw + order[startIdx]];
+    const uintptr_t arenaBase = uintptr_t(frame.vertices);
+    const uintptr_t arenaEnd = arenaBase + frame.vertexCapacity;
+    const auto inArena = [arenaBase, arenaEnd](const void* p) {
+        const uintptr_t at = uintptr_t(p);
+        return at >= arenaBase && at < arenaEnd;
+    };
+    if (d.indices || d.count < 3 || !inArena(d.vertices)
+        || d.state.vertexProgram >= render::VpCount || d.state.fragmentProgram >= render::FpCount)
+        return 0;
+    const auto triVerts = [](uint8_t prim, uint32_t c) -> uint32_t {
+        if (prim == render::PrimitiveTriangles)
+            return (c / 3) * 3;
+        return c >= 3 ? (c - 2) * 3 : 0;
+    };
+    const uint32_t stride = render::layout(d.state.layout).stride;
+    const uint32_t v0 = triVerts(d.state.primitive, d.count);
+    if (!stride || !v0 || used + size_t(v0) * stride > SplitBatchCap)
+        return 0;
+    const auto sameBatchState = [](const render::DrawState& a, const render::DrawState& b) -> bool {
+        return memcmp(a.textures, b.textures, sizeof(a.textures)) == 0
+            && memcmp(a.samplers, b.samplers, sizeof(a.samplers)) == 0
+            && a.vertexProgram == b.vertexProgram && a.fragmentProgram == b.fragmentProgram
+            && a.layout == b.layout && a.blendEnable == b.blendEnable
+            && a.srcBlend == b.srcBlend && a.dstBlend == b.dstBlend
+            && a.colorMask == b.colorMask && a.alphaTest == b.alphaTest
+            && a.depthEnable == b.depthEnable && a.depthWrite == b.depthWrite
+            && a.depthFunc == b.depthFunc && a.cullMode == b.cullMode
+            && a.factorOutput == b.factorOutput;
+    };
+    const auto sameConsts = [&frame](uint32_t a, uint32_t b, uint32_t floats) -> bool {
+        if (a == b)
+            return true;
+        if (a == render::NoConstants || b == render::NoConstants)
+            return false;
+        return memcmp(frame.constants + a, frame.constants + b, floats * sizeof(float)) == 0;
+    };
+    const uint32_t vFloats = render::vertexProgram(render::VertexProgram(d.state.vertexProgram)).constantFloats;
+    const uint32_t fFloats = render::fragmentProgram(render::FragmentProgram(d.state.fragmentProgram)).constantFloats;
+    const uint32_t count = uint32_t(order.size());
+    uint32_t totalVerts = v0;
+    uint32_t m = startIdx + 1;
+    while (m < count)
+    {
+        const render::DrawCall& d2 = frame.draws[scene.firstDraw + order[m]];
+        if (d2.indices || d2.count < 3 || !inArena(d2.vertices) || d2.viewport != d.viewport
+            || !sameBatchState(d.state, d2.state)
+            || !sameConsts(d.vertexConstants, d2.vertexConstants, vFloats)
+            || !sameConsts(d.fragmentConstants, d2.fragmentConstants, fFloats))
+            break;
+        const uint32_t addVerts = triVerts(d2.state.primitive, d2.count);
+        if (!addVerts || used + size_t(totalVerts + addVerts) * stride > SplitBatchCap)
+            break;
+        totalVerts += addVerts;
+        ++m;
+    }
+    if (m - startIdx < 2)
+        return 0;
+    if (verts.size() < SplitBatchCap)
+        verts.resize(SplitBatchCap);
+    uint8_t* dst = verts.data() + used;
+    uint8_t* out = dst;
+    for (uint32_t j = startIdx; j < m; ++j)
+    {
+        const render::DrawCall& dj = frame.draws[scene.firstDraw + order[j]];
+        const uint8_t* src = static_cast<const uint8_t*>(dj.vertices);
+        if (dj.state.primitive == render::PrimitiveTriangles)
+        {
+            const uint32_t nv = (dj.count / 3) * 3;
+            memcpy(out, src, size_t(nv) * stride);
+            out += size_t(nv) * stride;
+        }
+        else if (dj.state.primitive == render::PrimitiveStrip)
+        {
+            for (uint32_t t = 0; t + 2 < dj.count; ++t)
+            {
+                const uint32_t i0 = (t & 1) ? t + 1 : t;
+                const uint32_t i1 = (t & 1) ? t : t + 1;
+                memcpy(out, src + size_t(i0) * stride, stride); out += stride;
+                memcpy(out, src + size_t(i1) * stride, stride); out += stride;
+                memcpy(out, src + size_t(t + 2) * stride, stride); out += stride;
+            }
+        }
+        else
+        {
+            for (uint32_t t = 1; t + 1 < dj.count; ++t)
+            {
+                memcpy(out, src, stride); out += stride;
+                memcpy(out, src + size_t(t) * stride, stride); out += stride;
+                memcpy(out, src + size_t(t + 1) * stride, stride); out += stride;
+            }
+        }
+    }
+    used += size_t(totalVerts) * stride;
+    *mergedOut = d;
+    mergedOut->state.primitive = render::PrimitiveTriangles;
+    mergedOut->vertices = dst;
+    mergedOut->count = totalVerts;
+    mergedOut->vertexCount = totalVerts;
+    mergedOut->indices = nullptr;
+    return m - startIdx;
+}
+
 // drawScenes, planned: the same targets, clears, draws and discards.
 void Device::Impl::planScenes(render::Frame& frame)
 {
     forgetState(cx());
     cx().drawIndex = frame.index;
+    splitBatchUsed = 0;
     Slot& slot = slots[frame.index % Slots];
     for (uint32_t i = 0; i < frame.sceneCount; ++i)
     {
@@ -3178,7 +3767,7 @@ void Device::Impl::planScenes(render::Frame& frame)
             o[1 + 2 * PointerWords] = face;
             o[2 + 2 * PointerWords] = scene.width;
             o[3 + 2 * PointerWords] = scene.height;
-            o[4 + 2 * PointerWords] = 0;
+            o[4 + 2 * PointerWords] = !scene.target.color ? 1u : 0u;
             // Making a target can bind textures: their state is unknown after it.
             color->splitFrame = frame.index;
             cx().state.activeUnit = ~0u;
@@ -3190,13 +3779,35 @@ void Device::Impl::planScenes(render::Frame& frame)
             gl.ClearDepthf(scene.clearDepth);
             gl.Clear(GL_DEPTH_BUFFER_BIT);
         }
+        splitOrder.clear();
+        splitOrder.reserve(scene.drawCount);
         for (uint32_t n = 0; n < scene.drawCount; ++n)
+            if (frame.draws[scene.firstDraw + n].count)
+                splitOrder.push_back(n);
+        sortSceneOpaque(frame, scene, depth != nullptr, splitOrder, splitSortItems, nullptr);
+        uint32_t emitted = 0;
+        const uint32_t count = uint32_t(splitOrder.size());
+        for (uint32_t k = 0; k < count; ++k)
         {
-            const render::DrawCall& d = frame.draws[scene.firstDraw + n];
-            if (!d.count)
-                continue;
-            planDraw(frame, d);
-            commitSplit(splitStream, splitWaiting, splitMutex, splitProgress);
+            const render::DrawCall& d = frame.draws[scene.firstDraw + splitOrder[k]];
+            render::DrawCall merged;
+            const uint32_t mergedCount = (batch2d && !d.indices)
+                                       ? mergeSceneBatch2d(frame, scene, splitOrder, k, splitBatchVerts,
+                                                           splitBatchUsed, &merged)
+                                       : 0;
+            if (mergedCount >= 2)
+            {
+                planDraw(frame, merged);
+                if (statsOn)
+                    splitStats.batched2dRemoved += (mergedCount - 1);
+                k += mergedCount - 1;
+            }
+            else
+            {
+                planDraw(frame, d);
+            }
+            if ((emitted++ & 7) == 7 || splitWaiting.load(std::memory_order_relaxed))
+                commitSplit(splitStream, splitWaiting, splitMutex, splitProgress);
         }
         if (depth && gl.DiscardFramebufferEXT)
         {
@@ -3397,7 +4008,7 @@ void Device::Impl::planDraw(const render::Frame& frame, const render::DrawCall& 
     // Vertex inputs: the inputs the program declares (a superset of what it reads after linking).
     const render::VertexLayout& layout = render::layout(s.layout);
     const uint32_t attributes = vpAttributes[s.vertexProgram];
-    if (staticBuffers && planStatic(d, layout, attributes))
+    if (staticBuffers && planStatic(frame, d, layout, attributes))
     {
         ++cx().stats.draws;
         return;
@@ -3452,9 +4063,16 @@ void Device::Impl::planDraw(const render::Frame& frame, const render::DrawCall& 
 
 // gles_static, planner: a draw whose vertices (and indices) lie whole in buffers the layer wrote once, at a whole
 // vertex from the buffer's start: its generic inputs, then one SpStaticDraw. False: the draw takes client arrays.
-bool Device::Impl::planStatic(const render::DrawCall& d, const render::VertexLayout& layout, uint32_t attributes)
+bool Device::Impl::planStatic(const render::Frame& frame, const render::DrawCall& d, const render::VertexLayout& layout,
+                              uint32_t attributes)
 {
     if (!layout.stride || layout.positionT)
+        return false;
+    const uintptr_t vat = uintptr_t(d.vertices);
+    if (vat >= uintptr_t(frame.vertices) && vat < uintptr_t(frame.vertices) + frame.vertexCapacity)
+        return false;
+    if (!splitBatchVerts.empty() && vat >= uintptr_t(splitBatchVerts.data())
+        && vat < uintptr_t(splitBatchVerts.data()) + splitBatchVerts.size())
         return false;
     const Buffer* vb = nullptr;
     const Buffer* ib = nullptr;
@@ -3533,25 +4151,48 @@ GLuint Device::Impl::staticUpload(Buffer* b)
     if (hitchOn)
         hitchUploadUs += ticksUs() - start;
     b->uploaded = writes;
+    if (current == &auxCtx)
+        ++auxUploads;
     splitStats.staticBytes += b->size;
     return b->name;
 }
 
-// gles_static, render thread: the vertex array of a buffer pair, layout and inputs, made at first use (and left
+// gles_static, current context: the vertex array of a buffer pair, layout and inputs, made at first use (and left
 // bound then): each input at its offset from the buffer's start, the index buffer in it.
 GLuint Device::Impl::vaoFor(Buffer* vb, Buffer* ib, uint8_t layoutId, uint32_t inputs)
 {
+    const uint32_t ci = (current == &auxCtx) ? 1u : 0u;
+    const uint32_t layoutInputs = uint32_t(layoutId) | inputs << 8;
+    // In gles_pipeline, prepareFrame() and the handoff mutex synchronize static buffer writes ahead of draws.
+    const std::memory_order ord = pipeline ? std::memory_order_relaxed : std::memory_order_acquire;
+    const uint32_t vbWrites = vb->writes.load(ord);
+    const uint32_t ibWrites = ib ? ib->writes.load(ord) : 0;
+    Buffer::CachedVao& cv = vb->cachedVao[ci];
+    if (cv.vao && cv.gen == cx().vaoGeneration && cv.layoutInputs == layoutInputs
+        && vb->name && vb->uploaded == vbWrites
+        && (!ib ? cv.ibName == 0
+                : (ib->name && ib->uploaded == ibWrites && cv.ibName == ib->name && cv.ibWrites == ibWrites)))
+        return cv.vao;
     const GLuint vbName = staticUpload(vb);
     const GLuint ibName = ib ? staticUpload(ib) : 0;
-    const VaoKey key = { vbName, ibName, uint32_t(layoutId) | inputs << 8 };
-    auto it = vaos.find(key);
-    if (it != vaos.end())
+    const VaoKey key = { vbName, ibName, layoutInputs };
+    auto it = cx().vaos.find(key);
+    if (it != cx().vaos.end())
+    {
+        cv.vao = it->second;
+        cv.ibName = ibName;
+        cv.layoutInputs = layoutInputs;
+        cv.vbWrites = vbWrites;
+        cv.ibWrites = ibWrites;
+        cv.gen = cx().vaoGeneration;
         return it->second;
+    }
     GLuint vao = 0;
     gl.GenVertexArrays(1, &vao);
     if (!vao)
         return 0;
     gl.BindVertexArray(vao);
+    cx().boundVao = vao;
     gl.BindBuffer(GL_ARRAY_BUFFER, vbName);
     const render::VertexLayout& layout = render::layout(layoutId);
     for (uint32_t i = 0; i < layout.count; ++i)
@@ -3570,8 +4211,16 @@ GLuint Device::Impl::vaoFor(Buffer* vb, Buffer* ib, uint8_t layoutId, uint32_t i
     if (ibName)
         gl.BindBuffer(GL_ELEMENT_ARRAY_BUFFER, ibName);
     gl.BindBuffer(GL_ARRAY_BUFFER, 0);
-    vaos.emplace(key, vao);
-    ++splitStats.vaoCreates;
+    cx().boundArray = 0;
+    cx().vaos.emplace(key, vao);
+    if (split)
+        ++splitStats.vaoCreates;
+    cv.vao = vao;
+    cv.ibName = ibName;
+    cv.layoutInputs = layoutInputs;
+    cv.vbWrites = vbWrites;
+    cv.ibWrites = ibWrites;
+    cv.gen = cx().vaoGeneration;
     return vao;
 }
 
@@ -3608,44 +4257,55 @@ void Device::Impl::replaySplit(render::Frame& frame)
     uint32_t block = 0, pos = 0;
     Program* real = nullptr;
     // gles_static: the vertex array bound; the planned client-array state is vertex array 0's.
-    GLuint currentVao = 0;
-    const auto toVao0 = [&currentVao]() {
-        if (currentVao)
-        {
-            gl.BindVertexArray(0);
-            currentVao = 0;
-        }
+    bindVao(0);
+    const auto toVao0 = [this]() {
+        bindVao(0);
     };
     bool ok = false;
     uint64_t waited = 0;
+    std::string curPass;
+    uint64_t curPassStart = 0;
+    uint32_t curPassDraws = 0;
+    const auto flushPass = [&]() {
+        if (statsOn && curPassDraws && !curPass.empty())
+        {
+            cx().stats.passDraws[curPass] += curPassDraws;
+            cx().stats.passUs[curPass] += ticksUs() - curPassStart;
+        }
+        curPassDraws = 0;
+    };
+    uint32_t localCommitted = 0;
     while (true)
     {
         // Wait for more of the plan: a short spin, then the condition variable.
-        uint32_t committed = stream.committed.load(std::memory_order_acquire);
-        if (block * SplitBlockWords + pos >= committed)
+        if (block * SplitBlockWords + pos >= localCommitted)
         {
-            const uint64_t start = statsOn || hitchOn ? ticksUs() : 0;
-            for (int spin = 0; spin < 2000 && block * SplitBlockWords + pos >= committed; ++spin)
+            localCommitted = stream.committed.load(std::memory_order_acquire);
+            if (block * SplitBlockWords + pos >= localCommitted)
             {
+                const uint64_t start = statsOn || hitchOn ? ticksUs() : 0;
+                for (int spin = 0; spin < 2000 && block * SplitBlockWords + pos >= localCommitted; ++spin)
+                {
 #if defined(__arm__) || defined(__aarch64__)
-                __asm__ __volatile__("yield");
+                    __asm__ __volatile__("yield");
 #elif defined(__i386__) || defined(__x86_64__)
-                __asm__ __volatile__("pause");
+                    __asm__ __volatile__("pause");
 #endif
-                committed = stream.committed.load(std::memory_order_acquire);
+                    localCommitted = stream.committed.load(std::memory_order_acquire);
+                }
+                while (block * SplitBlockWords + pos >= localCommitted)
+                {
+                    LockGuard guard(splitMutex);
+                    splitWaiting.store(true, std::memory_order_seq_cst);
+                    localCommitted = stream.committed.load(std::memory_order_seq_cst);
+                    if (block * SplitBlockWords + pos >= localCommitted)
+                        splitProgress.waitFor(2);
+                    splitWaiting.store(false, std::memory_order_relaxed);
+                    localCommitted = stream.committed.load(std::memory_order_acquire);
+                }
+                if (statsOn || hitchOn)
+                    waited += ticksUs() - start;
             }
-            while (block * SplitBlockWords + pos >= committed)
-            {
-                LockGuard guard(splitMutex);
-                splitWaiting.store(true, std::memory_order_seq_cst);
-                committed = stream.committed.load(std::memory_order_seq_cst);
-                if (block * SplitBlockWords + pos >= committed)
-                    splitProgress.waitFor(2);
-                splitWaiting.store(false, std::memory_order_relaxed);
-                committed = stream.committed.load(std::memory_order_acquire);
-            }
-            if (statsOn || hitchOn)
-                waited += ticksUs() - start;
         }
         const uint32_t* r = stream.blocks[block].get() + pos;
         const uint32_t op = r[0];
@@ -3657,6 +4317,7 @@ void Device::Impl::replaySplit(render::Frame& frame)
             pos = 0;
             continue;
         case SpEnd:
+            flushPass();
             toVao0();
             hitchWaitUs += waited;
             if (statsOn)
@@ -3699,7 +4360,11 @@ void Device::Impl::replaySplit(render::Frame& frame)
                 const uint64_t start = statsOn ? ticksUs() : 0;
                 gl.DrawElements(r[1], fromWord<GLsizei>(r[2]), r[3], getPointer(r + 4));
                 if (statsOn)
+                {
                     cx().stats.drawCallUs += ticksUs() - start;
+                    ++splitStats.drawElements;
+                    ++curPassDraws;
+                }
                 ++cx().stats.draws;
             }
             words = 4 + PointerWords;
@@ -3711,7 +4376,11 @@ void Device::Impl::replaySplit(render::Frame& frame)
                 const uint64_t start = statsOn ? ticksUs() : 0;
                 gl.DrawArrays(r[1], fromWord<GLint>(r[2]), fromWord<GLsizei>(r[3]));
                 if (statsOn)
+                {
                     cx().stats.drawCallUs += ticksUs() - start;
+                    ++splitStats.drawArrays;
+                    ++curPassDraws;
+                }
                 ++cx().stats.draws;
             }
             words = 4;
@@ -3726,10 +4395,9 @@ void Device::Impl::replaySplit(render::Frame& frame)
                 const GLuint vao = vaoFor(vb, a[5] ? ib : nullptr, uint8_t(a[0] & 0xff), a[0] >> 8);
                 if (vao)
                 {
-                    if (vao != currentVao)
+                    if (vao != cx().boundVao)
                     {
-                        gl.BindVertexArray(vao);
-                        currentVao = vao;
+                        bindVao(vao);
                         ++splitStats.vaoBinds;
                     }
                     const uint64_t start = statsOn ? ticksUs() : 0;
@@ -3739,7 +4407,10 @@ void Device::Impl::replaySplit(render::Frame& frame)
                     else
                         gl.DrawArrays(a[1], GLint(a[4]), GLsizei(a[2]));
                     if (statsOn)
+                    {
                         cx().stats.drawCallUs += ticksUs() - start;
+                        ++curPassDraws;
+                    }
                     ++cx().stats.draws;
                     ++splitStats.staticDraws;
                 }
@@ -3774,6 +4445,8 @@ void Device::Impl::replaySplit(render::Frame& frame)
             {
                 gl.UseProgram(real->id);
                 cx().state.program = ~0u;
+                if (statsOn)
+                    ++splitStats.programBinds;
             }
             words = 1 + PointerWords;
             break;
@@ -3784,24 +4457,36 @@ void Device::Impl::replaySplit(render::Frame& frame)
                 const GLint location = r[1] ? (r[2] < 8 ? real->fragmentFields[r[2]] : -1)
                                             : (r[2] < 16 ? real->vertexFields[r[2]] : -1);
                 if (location >= 0)
+                {
                     gl.Uniform4fv(location, GLsizei(r[3]), reinterpret_cast<const float*>(r + 4));
+                    if (statsOn)
+                        ++splitStats.uniformCalls;
+                }
             }
             words = 4 + r[3] * 4;
             break;
         case SpPixel:
             if (ok && real->pixel >= 0)
+            {
                 gl.Uniform2f(real->pixel, fromWord<float>(r[1]), fromWord<float>(r[2]));
+                if (statsOn)
+                    ++splitStats.pixelCalls;
+            }
             words = 3;
             break;
         case SpTexture:
         {
             const Texture* t = static_cast<const Texture*>(getPointer(r + 2));
             gl.BindTexture(r[1], t ? t->name : r[1] == GL_TEXTURE_CUBE_MAP ? blackCube : black->name);
+            if (statsOn)
+                ++splitStats.texBinds;
             words = 2 + PointerWords;
             break;
         }
         case SpSampler:
             gl.BindSampler(r[1], r[2] == ~0u ? 0 : splitSampler(r[2]));
+            if (statsOn)
+                ++splitStats.samplerBinds;
             words = 3;
             break;
         case SpPrepareTexture:
@@ -3842,9 +4527,11 @@ void Device::Impl::replaySplit(render::Frame& frame)
         }
         case SpTarget:
         {
+            flushPass();
             Texture* color = static_cast<Texture*>(const_cast<void*>(getPointer(r + 1)));
             Depth* depth = static_cast<Depth*>(const_cast<void*>(getPointer(r + 1 + PointerWords)));
             const uint32_t face = r[1 + 2 * PointerWords], w = r[2 + 2 * PointerWords], h = r[3 + 2 * PointerWords];
+            const bool isBack = r[4 + 2 * PointerWords] != 0;
             cx().state.activeUnit = ~0u;
             for (uint32_t u = 0; u < render::MaxSamplers; ++u)
                 cx().state.textures[u] = ~0u;
@@ -3853,6 +4540,15 @@ void Device::Impl::replaySplit(render::Frame& frame)
             const GLuint fbo = framebuffer(color, color->name, face, depth, w, h);
             gl.BindFramebuffer(GL_FRAMEBUFFER, fbo);
             cx().state.framebuffer = fbo;
+            if (statsOn)
+            {
+                ++splitStats.fboBinds;
+                char pass[48];
+                snprintf(pass, sizeof(pass), "%s%ux%u%s", isBack ? "back " : color->desc.cube ? "cube " : "",
+                         unsigned(w), unsigned(h), depth ? "" : " no-depth");
+                curPass = pass;
+                curPassStart = ticksUs();
+            }
             words = 5 + 2 * PointerWords;
             break;
         }
@@ -3873,9 +4569,9 @@ void Device::Impl::drawFrameSplit(render::Frame& frame)
     collectGarbage();
     if (hitchOn)
         hitchUploadUs += ticksUs() - garbageStart;
-    // The state the planner starts from: no vertex array enabled.
-    for (uint32_t i = 0; i < 16; ++i)
-        gl.DisableVertexAttribArray(i);
+    // The state the planner starts from: no vertex array enabled (present/overlays only use 0..1).
+    gl.DisableVertexAttribArray(0);
+    gl.DisableVertexAttribArray(1);
     splitStream.reset();
     {
         LockGuard guard(splitMutex);
@@ -3892,7 +4588,7 @@ void Device::Impl::drawFrameSplit(render::Frame& frame)
     }
     for (uint32_t u = 0; u < render::MaxSamplers; ++u)
         gl.BindSampler(u, 0);
-    for (uint32_t i = 0; i < 16; ++i)
+    for (uint32_t i = 0; i < render::UsageCount; ++i)
         gl.DisableVertexAttribArray(i);
     forgetState(cx());
 }
@@ -4362,6 +5058,7 @@ void Device::Impl::drawScenes(render::Frame& frame, uint32_t first, uint32_t end
 {
     Slot& slot = slots[frame.index % Slots];
     cx().drawIndex = frame.index;
+    cx().lastDrawViewport = 0xffff;
     for (uint32_t i = first; i < end; ++i)
     {
         const render::Scene& scene = frame.scenes[i];
@@ -4377,7 +5074,27 @@ void Device::Impl::drawScenes(render::Frame& frame, uint32_t first, uint32_t end
         const uint32_t face = scene.target.face < 6 ? scene.target.face : 0;
         if (!pipeline)
             prepareTexture(color);
-        const GLuint colorName = pipeline && scene.target.color ? writeName(color, frame.index) : color->name;
+        if (current == &mainCtx && pendingAuxFence && scene.target.color
+            && color->versioned.load(std::memory_order_relaxed))
+            consumeAuxFence();
+        GLuint colorName = color->name;
+        if (pipeline && scene.target.color)
+        {
+            uint8_t skipMask = 0;
+            if (pipeSkipCopy)
+            {
+                for (uint32_t k = first; k < end; ++k)
+                {
+                    if (frame.scenes[k].target.color == scene.target.color)
+                    {
+                        const uint32_t f = color->desc.cube
+                                         ? (frame.scenes[k].target.face < 6 ? frame.scenes[k].target.face : 0) : 0;
+                        skipMask |= uint8_t(1u << f);
+                    }
+                }
+            }
+            colorName = writeName(color, frame.index, skipMask);
+        }
         bindFramebuffer(framebuffer(color, colorName, face, depth, scene.width, scene.height));
         if (statsOn && scene.drawCount)
         {
@@ -4404,11 +5121,69 @@ void Device::Impl::drawScenes(render::Frame& frame, uint32_t first, uint32_t end
         }
         else
         {
+            std::vector<uint32_t>& order = cx().sceneOrder;
+            order.clear();
+            order.reserve(scene.drawCount);
             for (uint32_t n = 0; n < scene.drawCount; ++n)
+                if (frame.draws[scene.firstDraw + n].count)
+                    order.push_back(n);
+            const Slot::StaticRef* staticRefs = (staticBuffers && pipeline && slot.staticRefs.size() == frame.drawCount)
+                                              ? slot.staticRefs.data() : nullptr;
+            sortSceneOpaque(frame, scene, depth != nullptr, order, cx().sortItems, staticRefs);
+            size_t batchUsed = 0;
+            cx().lastRasterBits = ~0ull;
+            const uint32_t count = uint32_t(order.size());
+            for (uint32_t k = 0; k < count; ++k)
             {
-                const render::DrawCall& d = frame.draws[scene.firstDraw + n];
-                if (d.count)
-                    draw(frame, d);
+                const uint32_t drawIdx = scene.firstDraw + order[k];
+                const render::DrawCall& d = frame.draws[drawIdx];
+                render::DrawCall merged;
+                const uint32_t mergedCount = (batch2d && !d.indices)
+                                           ? mergeSceneBatch2d(frame, scene, order, k, cx().batchVerts,
+                                                               batchUsed, &merged)
+                                           : 0;
+                if (mergedCount >= 2)
+                {
+                    draw(frame, merged, nullptr);
+                    k += mergedCount - 1;
+                }
+                else
+                {
+                    const Slot::StaticRef* sr = staticRefs ? &staticRefs[drawIdx] : nullptr;
+                    uint32_t extra = 0;
+                    uint32_t totalCount = d.count;
+                    if (mergeStatic && sr && sr->vb && sr->ib && d.indices
+                        && d.state.primitive == render::PrimitiveTriangles && d.count > 0 && (d.count % 3) == 0)
+                    {
+                        while (k + extra + 1 < count)
+                        {
+                            const uint32_t nextDrawIdx = scene.firstDraw + order[k + extra + 1];
+                            const render::DrawCall& d2 = frame.draws[nextDrawIdx];
+                            const Slot::StaticRef& sr2 = staticRefs[nextDrawIdx];
+                            if (sr2.vb != sr->vb || sr2.ib != sr->ib || sr2.vbOff != sr->vbOff
+                                || d2.viewport != d.viewport || d2.vertexConstants != d.vertexConstants
+                                || d2.fragmentConstants != d.fragmentConstants
+                                || d2.count == 0 || (d2.count % 3) != 0
+                                || sr2.ibOff != sr->ibOff + totalCount * 2u
+                                || memcmp(&d2.state, &d.state, sizeof(d.state)) != 0)
+                                break;
+                            totalCount += d2.count;
+                            ++extra;
+                        }
+                    }
+                    if (extra)
+                    {
+                        render::DrawCall combined = d;
+                        combined.count = totalCount;
+                        draw(frame, combined, sr);
+                        k += extra;
+                        cx().stats.mergedStaticDraws += extra;
+                    }
+                    else
+                    {
+                        draw(frame, d, sr);
+                    }
+                }
             }
         }
         // The depth is not needed after the frame's last scene that uses it.
@@ -4423,6 +5198,9 @@ void Device::Impl::drawScenes(render::Frame& frame, uint32_t first, uint32_t end
                 gl.DiscardFramebufferEXT(GL_FRAMEBUFFER, 1, &attachment);
             }
         }
+        if (flushFbo && current == &mainCtx && scene.drawCount >= 128 && i + 1 < end
+            && frame.scenes[i + 1].target.color != scene.target.color)
+            gl.Flush();
     }
 }
 
@@ -4431,44 +5209,73 @@ void Device::Impl::drawScenes(render::Frame& frame, uint32_t first, uint32_t end
 
 GLuint Device::Impl::sampleName(const Texture* t, uint32_t frame) const
 {
-    if (!t->versioned.load(std::memory_order_acquire))
+    if (!t->desc.target || !t->versioned.load(std::memory_order_acquire))
         return t->name;
-    const uint32_t w0 = t->written[0].load(std::memory_order_acquire);
-    const uint32_t w1 = t->written[1].load(std::memory_order_acquire);
-    const bool a0 = w0 && w0 <= frame, a1 = w1 && w1 <= frame;
-    if (a0 && a1)
-        return w0 >= w1 ? t->name : t->alt;
-    return a1 ? t->alt : t->name;
+    uint32_t bestW = 0;
+    GLuint bestName = t->name;
+    for (uint32_t v = 0; v < Texture::VersionCount; ++v)
+    {
+        const uint32_t w = t->written[v].load(std::memory_order_acquire);
+        if (w && w <= frame && w >= bestW)
+        {
+            bestW = w;
+            bestName = t->versions[v];
+        }
+    }
+    return bestName;
 }
 
-GLuint Device::Impl::writeName(Texture* t, uint32_t frame)
+GLuint Device::Impl::writeName(Texture* t, uint32_t frame, uint8_t skipCopyMask)
 {
     if (!t->versioned.load(std::memory_order_acquire))
         return t->name;
-    const GLuint names[2] = { t->name, t->alt };
-    const uint32_t w[2] = { t->written[0].load(std::memory_order_acquire),
-                            t->written[1].load(std::memory_order_acquire) };
-    for (uint32_t v = 0; v < 2; ++v)
+    uint32_t w[Texture::VersionCount];
+    for (uint32_t v = 0; v < Texture::VersionCount; ++v)
+    {
+        w[v] = t->written[v].load(std::memory_order_acquire);
         if (w[v] == frame)
-            return names[v];
-    // The frame's first write goes to the version the previous frame does not sample (its main draws may still be
-    // reading the other one), continuing from the content that frame saw, as one texture would. The version written
-    // was last read by frame - 2 at the latest, which the caller waited for.
-    const uint32_t s = sampleName(t, frame - 1) == t->name ? 0 : 1, o = s ^ 1;
+            return t->versions[v];
+    }
+    // The frame's first write goes to the oldest written version (last read at latest by frame - 3), continuing
+    // from the newest completed version <= frame - 1.
+    uint32_t o = 0;
+    for (uint32_t v = 1; v < Texture::VersionCount; ++v)
+        if (w[v] < w[o])
+            o = v;
+    uint32_t s = 0;
+    uint32_t bestW = 0;
+    for (uint32_t v = 0; v < Texture::VersionCount; ++v)
+    {
+        if (w[v] && w[v] <= frame - 1 && w[v] >= bestW)
+        {
+            bestW = w[v];
+            s = v;
+        }
+    }
     if (w[s] > w[o])
-        copyTexture(t, names[s], names[o]);
+    {
+        const uint8_t allMask = t->desc.cube ? 0x3fu : 0x1u;
+        const uint8_t copyMask = pipeSkipCopy ? uint8_t(allMask & ~skipCopyMask) : allMask;
+        if (copyMask)
+            copyTexture(t, t->versions[s], t->versions[o], copyMask);
+    }
     t->written[o].store(frame, std::memory_order_release);
-    return names[o];
+    return t->versions[o];
 }
 
-void Device::Impl::copyTexture(const Texture* t, GLuint from, GLuint to)
+void Device::Impl::copyTexture(const Texture* t, GLuint from, GLuint to, uint8_t faceMask)
 {
+    if (!faceMask)
+        return;
+    const uint64_t t0 = (statsOn && current == &auxCtx) ? ticksUs() : 0;
     Ctx& c = cx();
     if (!c.copyFramebuffers[0])
         gl.GenFramebuffers(2, c.copyFramebuffers);
     const uint32_t faces = t->desc.cube ? 6 : 1;
     for (uint32_t face = 0; face < faces; ++face)
     {
+        if (!(faceMask & (1u << face)))
+            continue;
         const GLenum image = t->desc.cube ? GL_TEXTURE_CUBE_MAP_POSITIVE_X + face : GL_TEXTURE_2D;
         gl.BindFramebuffer(ReadFramebuffer, c.copyFramebuffers[0]);
         gl.FramebufferTexture2D(ReadFramebuffer, GL_COLOR_ATTACHMENT0, image, from, 0);
@@ -4478,28 +5285,35 @@ void Device::Impl::copyTexture(const Texture* t, GLuint from, GLuint to)
                            GL_COLOR_BUFFER_BIT, GL_NEAREST);
     }
     c.state.framebuffer = ~0u;
+    if (statsOn && current == &auxCtx)
+        auxStats.copyTexUs += ticksUs() - t0;
 }
 
-// A target the second context will write: a second GL texture, the first holding the content up to frame - 1.
+// A target the second context will write: 3 versioned GL textures (versions[0] holds up to frame - 1).
 void Device::Impl::makeVersioned(Texture* t, uint32_t frame)
 {
     const render::TextureDesc& d = t->desc;
     const GLenum target = d.cube ? GL_TEXTURE_CUBE_MAP : GL_TEXTURE_2D;
-    gl.GenTextures(1, &t->alt);
-    bindTexture(0, target, t->alt);
-    if (d.cube)
-        for (GLenum face = 0; face < 6; ++face)
-            gl.TexImage2D(GL_TEXTURE_CUBE_MAP_POSITIVE_X + face, 0, GL_RGBA, d.width, d.height, 0, GL_RGBA,
-                          GL_UNSIGNED_BYTE, nullptr);
-    else
-        gl.TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, d.width, d.height, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
-    gl.TexParameteri(target, TextureMaxLevel, 0);
-    gl.TexParameteri(target, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-    gl.TexParameteri(target, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-    gl.TexParameteri(target, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-    gl.TexParameteri(target, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    t->versions[0] = t->name;
+    for (uint32_t v = 1; v < Texture::VersionCount; ++v)
+    {
+        gl.GenTextures(1, &t->versions[v]);
+        bindTexture(0, target, t->versions[v], true);
+        if (d.cube)
+            for (GLenum face = 0; face < 6; ++face)
+                gl.TexImage2D(GL_TEXTURE_CUBE_MAP_POSITIVE_X + face, 0, GL_RGBA, d.width, d.height, 0, GL_RGBA,
+                              GL_UNSIGNED_BYTE, nullptr);
+        else
+            gl.TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, d.width, d.height, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+        gl.TexParameteri(target, TextureMaxLevel, 0);
+        gl.TexParameteri(target, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        gl.TexParameteri(target, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        gl.TexParameteri(target, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        gl.TexParameteri(target, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    }
     t->written[0].store(frame - 1, std::memory_order_relaxed);
-    t->written[1].store(0, std::memory_order_relaxed);
+    for (uint32_t v = 1; v < Texture::VersionCount; ++v)
+        t->written[v].store(0, std::memory_order_relaxed);
     t->versioned.store(true, std::memory_order_release);
 }
 
@@ -4510,9 +5324,11 @@ GLuint Device::Impl::samplerObject(const Texture* t, const render::Sampler& sm, 
     const bool mips = t->desc.levels > 1 && sm.mip != render::MipNone && (es3 || t->mipComplete) && pow2;
     const uint32_t key = uint32_t(sm.addressU & 3) | uint32_t(sm.addressV & 3) << 2 | uint32_t(sm.filter & 3) << 4
                        | uint32_t(mips ? sm.mip & 3 : 0) << 6 | uint32_t(cube) << 8 | uint32_t(pow2) << 9;
-    auto it = cx().samplerObjects.find(key);
-    if (it != cx().samplerObjects.end())
-        return it->second;
+    if (key >= 1024)
+        return 0;
+    GLuint& cached = cx().samplerObjects[key];
+    if (cached)
+        return cached;
     const auto wrap = [pow2, cube](uint8_t a) -> GLint {
         return cube || !pow2 || a == render::AddressClamp ? GL_CLAMP_TO_EDGE
              : a == render::AddressMirror ? GL_MIRRORED_REPEAT : GL_REPEAT;
@@ -4527,7 +5343,7 @@ GLuint Device::Impl::samplerObject(const Texture* t, const render::Sampler& sm, 
     gl.SamplerParameteri(sampler, GL_TEXTURE_WRAP_T, wrap(sm.addressV));
     gl.SamplerParameteri(sampler, GL_TEXTURE_MIN_FILTER, minFilter);
     gl.SamplerParameteri(sampler, GL_TEXTURE_MAG_FILTER, (sm.filter & 2) ? GL_LINEAR : GL_NEAREST);
-    cx().samplerObjects.emplace(key, sampler);
+    cached = sampler;
     return sampler;
 }
 
@@ -4537,6 +5353,102 @@ void Device::Impl::bindSampler(uint32_t unit, GLuint sampler)
     {
         gl.BindSampler(unit, sampler);
         cx().samplers[unit] = sampler;
+    }
+}
+
+void Device::Impl::resolveStaticRefs(render::Frame& frame)
+{
+    Slot& slot = slots[frame.index % Slots];
+    slot.staticRefs.assign(frame.drawCount, Slot::StaticRef{});
+    const uintptr_t arenaBase = uintptr_t(frame.vertices);
+    const uintptr_t arenaEnd = arenaBase + frame.vertexCapacity;
+    const auto inArena = [arenaBase, arenaEnd](const void* p) {
+        const uintptr_t at = uintptr_t(p);
+        return at >= arenaBase && at < arenaEnd;
+    };
+    LwLockGuard guard(buffersLock);
+    Buffer* lastVb = nullptr;
+    Buffer* lastIb = nullptr;
+    const auto findBuf = [this](const void* pointer, Buffer*& last) -> Buffer* {
+        const uintptr_t at = uintptr_t(pointer);
+        if (last && at >= uintptr_t(last->data) && at < uintptr_t(last->data) + last->size)
+            return last;
+        auto it = buffers.upper_bound(at);
+        if (it == buffers.begin())
+            return nullptr;
+        --it;
+        if (at < it->first + it->second->size)
+        {
+            last = it->second;
+            return last;
+        }
+        return nullptr;
+    };
+    for (uint32_t i = 0; i < frame.drawCount; ++i)
+    {
+        const render::DrawCall& d = frame.draws[i];
+        if (!d.count || inArena(d.vertices) || (d.indices && inArena(d.indices)))
+            continue;
+        const render::VertexLayout& layout = render::layout(d.state.layout);
+        if (!layout.stride)
+            continue;
+        Buffer* vb = findBuf(d.vertices, lastVb);
+        if (!vb || vb->writes.load(std::memory_order_acquire) > 1)
+            continue;
+        const uintptr_t vbOff = uintptr_t(d.vertices) - uintptr_t(vb->data);
+        const uint32_t vertices = d.indices ? d.vertexCount : d.count;
+        if (vbOff % layout.stride || vbOff + uint64_t(vertices) * layout.stride > vb->size
+            || vbOff / layout.stride > 0x7fffffffu)
+            continue;
+        Buffer* ib = nullptr;
+        uintptr_t ibOff = 0;
+        if (d.indices)
+        {
+            ib = findBuf(d.indices, lastIb);
+            if (!ib || ib->writes.load(std::memory_order_acquire) > 1)
+                continue;
+            ibOff = uintptr_t(d.indices) - uintptr_t(ib->data);
+            if ((ibOff & 1) || ibOff + uint64_t(d.count) * 2 > ib->size || ibOff > 0xffffffffu)
+                continue;
+        }
+        slot.staticRefs[i] = Slot::StaticRef{ vb, ib, uint32_t(vbOff), uint32_t(ibOff) };
+    }
+}
+
+int Device::Impl::pipeResolveEntry(void* self)
+{
+    if (perf::enabled())
+        perf::trackThread("gles_prep");
+    static_cast<Impl*>(self)->pipeResolveRun();
+    return 0;
+}
+
+void Device::Impl::pipeResolveRun()
+{
+    while (true)
+    {
+        render::Frame* frame = nullptr;
+        {
+            LockGuard guard(pipeResolveMutex);
+            while (!pipeResolveStop && pipeResolveQueue.empty())
+                pipeResolveWake.wait();
+            if (pipeResolveStop && pipeResolveQueue.empty())
+                break;
+            frame = pipeResolveQueue.front();
+            pipeResolveQueue.pop_front();
+        }
+        if (frame->resolve)
+        {
+            frame->resolve(*frame);
+            frame->resolve = nullptr;
+        }
+        if (staticBuffers)
+            resolveStaticRefs(*frame);
+        {
+            LockGuard guard(pipeResolveMutex);
+            slots[frame->index % Slots].preResolved.store(true, std::memory_order_release);
+            pipeResolveDone.broadcast();
+        }
     }
 }
 
@@ -4561,8 +5473,26 @@ void Device::Impl::prepareFrame(render::Frame& frame)
         if (!d.count)
             continue;
         for (const render::TextureStorage* t : d.state.textures)
-            if (t)
-                prepareTexture(const_cast<Texture*>(static_cast<const Texture*>(t)));
+        {
+            if (!t)
+                continue;
+            Texture* tx = const_cast<Texture*>(static_cast<const Texture*>(t));
+            if (!tx->name || (!tx->desc.target && tx->writes.load(std::memory_order_acquire) != tx->uploaded))
+                prepareTexture(tx);
+        }
+    }
+    if (!staticBuffers)
+        return;
+    if (!pipePreResolve)
+        resolveStaticRefs(frame);
+    for (const Slot::StaticRef& sr : slot.staticRefs)
+    {
+        if (!sr.vb)
+            continue;
+        if (!sr.vb->name || sr.vb->uploaded != sr.vb->writes.load(std::memory_order_acquire))
+            staticUpload(sr.vb);
+        if (sr.ib && (!sr.ib->name || sr.ib->uploaded != sr.ib->writes.load(std::memory_order_acquire)))
+            staticUpload(sr.ib);
     }
 }
 
@@ -4593,14 +5523,15 @@ uint32_t Device::Impl::planSplit(const render::Frame& frame, uint32_t* leadOut, 
     };
     // The reflection run: after up to 4 other scenes (the game clears the back buffer first), which the main context
     // keeps and draws after the run's draws on the GPU, so they must not depend on each other.
-    uint32_t lead = 0;
-    while (lead < frame.sceneCount && lead < 4 && !reflection(lead))
-        ++lead;
-    uint32_t split = lead;
-    while (split < frame.sceneCount && reflection(split))
-        ++split;
-    if (split == lead)
-        lead = split = 0;
+    uint32_t origLead = 0;
+    while (origLead < frame.sceneCount && origLead < 4 && !reflection(origLead))
+        ++origLead;
+    uint32_t origSplit = origLead;
+    while (origSplit < frame.sceneCount && reflection(origSplit))
+        ++origSplit;
+    if (origSplit == origLead)
+        origLead = origSplit = 0;
+
     std::vector<const void*> mainWritten, mainDepths, auxWritten, auxDepths;
     const auto collect = [&](uint32_t from, uint32_t to) {
         mainWritten.assign(1, slot.offscreen);
@@ -4617,43 +5548,167 @@ uint32_t Device::Impl::planSplit(const render::Frame& frame, uint32_t* leadOut, 
                 (aux ? auxDepths : mainDepths).push_back(d);
         }
     };
-    collect(lead, split);
-    // A dependency on the main context's draws of this frame puts the whole frame there (waiting for them every frame
-    // would be serial anyway). One on the previous frame's (after a frame drawn there) costs one wait for it.
+    const auto checkSplit = [&](uint32_t from, uint32_t to, bool allowBalanced, bool* prevOut) -> const char* {
+        collect(from, to);
+        for (uint32_t i = 0; i < from; ++i)
+        {
+            if (allowBalanced && i >= origLead)
+                continue;
+            const render::Scene& scene = frame.scenes[i];
+            for (uint32_t n = 0; n < scene.drawCount; ++n)
+                for (const render::TextureStorage* t : frame.draws[scene.firstDraw + n].state.textures)
+                    if (t && t->desc.target && has(auxWritten, t))
+                        return "a scene before the reflections samples one of their targets";
+        }
+        bool prev = false;
+        for (uint32_t i = from; i < to; ++i)
+        {
+            const render::Scene& scene = frame.scenes[i];
+            for (uint32_t n = 0; n < scene.drawCount; ++n)
+                for (const render::TextureStorage* t : frame.draws[scene.firstDraw + n].state.textures)
+                    if (t && t->desc.target)
+                    {
+                        if (has(mainWritten, t))
+                        {
+                            const Texture* tx = static_cast<const Texture*>(t);
+                            if (!(allowBalanced && t != slot.offscreen && tx->versioned.load(std::memory_order_relaxed)))
+                                return "a reflection samples a target the main view writes";
+                            // aux samples frame - 3 via mainOwned (already complete after waitMain(frame - 3)).
+                            continue;
+                        }
+                        prev = prev || has(prevMainWritten, t);
+                    }
+        }
+        for (const void* t : auxWritten)
+        {
+            if (has(mainWritten, t))
+                return "a reflection target is also written by the main view";
+            prev = prev || has(prevMainWritten, t);
+        }
+        for (const void* d : auxDepths)
+        {
+            bool independent = false;
+            if (allowBalanced)
+            {
+                independent = true;
+                for (uint32_t i = 0; i < frame.sceneCount; ++i)
+                {
+                    if (depthOf(frame.scenes[i]) == d && !frame.scenes[i].depthCleared)
+                    {
+                        independent = false;
+                        break;
+                    }
+                }
+            }
+            if (has(mainDepths, d) && !independent)
+                return "a reflection shares a depth buffer with the main view";
+            if (!independent)
+                prev = prev || has(prevMainDepths, d);
+        }
+        *prevOut = prev;
+        return nullptr;
+    };
+
+    uint32_t mid = origLead;
+    uint32_t drawsA = 0, drawsB = 0, origMax = 0, maxA = 0, maxB = 0, bestMax = 0;
+    bool haveBalancedSplit = false;
+    if (pipeBalance && origSplit > origLead + 1)
+    {
+        const void* firstTarget = frame.scenes[origLead].target.color;
+        mid = origLead + 1;
+        while (mid < origSplit && frame.scenes[mid].target.color == firstTarget)
+            ++mid;
+        if (mid < origSplit)
+        {
+            for (uint32_t i = origLead; i < mid; ++i)
+                drawsA += frame.scenes[i].drawCount;
+            for (uint32_t i = mid; i < origSplit; ++i)
+                drawsB += frame.scenes[i].drawCount;
+            const uint32_t allAux = drawsA + drawsB;
+            const uint32_t total = frame.drawCount;
+            origMax = std::max(allAux, total > allAux ? total - allAux : 0u);
+            maxA = std::max(drawsA, total > drawsA ? total - drawsA : 0u);
+            maxB = std::max(drawsB, total > drawsB ? total - drawsB : 0u);
+            bestMax = std::min(maxA, maxB);
+            haveBalancedSplit = true;
+            if (bestMax + 40 < origMax)
+            {
+                ++pipeOverCount;
+                pipeUnderCount = 0;
+                if (pipeOverCount >= 3)
+                    pipeDropHeavy = true;
+            }
+            else if (bestMax + 10 >= origMax)
+            {
+                ++pipeUnderCount;
+                pipeOverCount = 0;
+                if (pipeUnderCount >= 15)
+                {
+                    pipeDropHeavy = false;
+                    pipeBalChoice = 0;
+                }
+            }
+            else
+            {
+                pipeOverCount = pipeUnderCount = 0;
+            }
+        }
+    }
+
+    uint32_t lead = origLead, split = origSplit;
     const char* reason = split ? nullptr : "no leading reflection scene";
     bool previous = false;
-    for (uint32_t i = 0; i < lead && !reason; ++i)
+    bool didBalance = false;
+    if (pipeBalance && pipeDropHeavy && haveBalancedSplit && bestMax < origMax)
     {
-        const render::Scene& scene = frame.scenes[i];
-        for (uint32_t n = 0; n < scene.drawCount && !reason; ++n)
-            for (const render::TextureStorage* t : frame.draws[scene.firstDraw + n].state.textures)
-                if (t && t->desc.target && has(auxWritten, t))
-                    reason = "a scene before the reflections samples one of their targets";
+        bool preferB;
+        if (pipeBalChoice == 1)
+            preferB = !(maxA + 25 < maxB);
+        else if (pipeBalChoice == 2)
+            preferB = (maxB + 25 < maxA);
+        else
+            preferB = (maxB <= maxA);
+        const uint32_t cands[2][2] = {
+            { preferB ? mid : origLead, preferB ? origSplit : mid },
+            { preferB ? origLead : mid, preferB ? mid : origSplit },
+        };
+        const uint32_t candMax[2] = { preferB ? maxB : maxA, preferB ? maxA : maxB };
+        const char* candReasons[2] = { nullptr, nullptr };
+        for (int c = 0; c < 2; ++c)
+        {
+            if (candMax[c] >= origMax)
+            {
+                candReasons[c] = "worse than keeping both on aux";
+                continue;
+            }
+            bool candPrev = false;
+            candReasons[c] = checkSplit(cands[c][0], cands[c][1], true, &candPrev);
+            if (!candReasons[c])
+            {
+                lead = cands[c][0];
+                split = cands[c][1];
+                previous = candPrev;
+                didBalance = true;
+                pipeBalChoice = (cands[c][0] == mid) ? 1 : 2;
+                break;
+            }
+        }
+        static bool s_loggedBalanceReject = false;
+        if (!didBalance && !s_loggedBalanceReject)
+        {
+            s_loggedBalanceReject = true;
+            logInfo("gles: pipeBalance rejected (orig %u..%u mid %u draws %u/%u total %u): cand0='%s', cand1='%s'",
+                    unsigned(origLead), unsigned(origSplit), unsigned(mid), unsigned(drawsA), unsigned(drawsB),
+                    unsigned(frame.drawCount), candReasons[0] ? candReasons[0] : "ok",
+                    candReasons[1] ? candReasons[1] : "ok");
+        }
     }
-    for (uint32_t i = lead; i < split && !reason; ++i)
-    {
-        const render::Scene& scene = frame.scenes[i];
-        for (uint32_t n = 0; n < scene.drawCount && !reason; ++n)
-            for (const render::TextureStorage* t : frame.draws[scene.firstDraw + n].state.textures)
-                if (t && t->desc.target)
-                {
-                    if (has(mainWritten, t))
-                        reason = "a reflection samples a target the main view writes";
-                    previous = previous || has(prevMainWritten, t);
-                }
-    }
-    for (const void* t : auxWritten)
-    {
-        if (!reason && has(mainWritten, t))
-            reason = "a reflection target is also written by the main view";
-        previous = previous || has(prevMainWritten, t);
-    }
-    for (const void* d : auxDepths)
-    {
-        if (!reason && has(mainDepths, d))
-            reason = "a reflection shares a depth buffer with the main view";
-        previous = previous || has(prevMainDepths, d);
-    }
+    if (!didBalance && split)
+        reason = checkSplit(origLead, origSplit, false, &previous);
+    else if (!split)
+        collect(0, 0);
+    if (didBalance && statsOn)
+        ++auxStats.balanced;
     if (reason)
     {
         if (statsOn && split && (++auxStats.fallbacks % 120) == 1)
@@ -4665,9 +5720,10 @@ uint32_t Device::Impl::planSplit(const render::Frame& frame, uint32_t* leadOut, 
     {
         *newVersions = previous;
     }
-    for (const void* t : mainWritten)
-        if (t != slot.offscreen && static_cast<const Texture*>(t)->versioned.load(std::memory_order_relaxed))
-            *mainWritesVersioned = true;
+    if (split == 0)
+        for (const void* t : mainWritten)
+            if (t != slot.offscreen && static_cast<const Texture*>(t)->versioned.load(std::memory_order_relaxed))
+                *mainWritesVersioned = true;
     for (const void* t : auxWritten)
     {
         Texture* texture = const_cast<Texture*>(static_cast<const Texture*>(t));
@@ -4677,6 +5733,11 @@ uint32_t Device::Impl::planSplit(const render::Frame& frame, uint32_t* leadOut, 
             *newVersions = true;
         }
     }
+    for (const void* t : auxWritten)
+        const_cast<Texture*>(static_cast<const Texture*>(t))->mainOwned.store(false, std::memory_order_relaxed);
+    for (const void* t : mainWritten)
+        if (t != slot.offscreen && static_cast<const Texture*>(t)->versioned.load(std::memory_order_relaxed))
+            const_cast<Texture*>(static_cast<const Texture*>(t))->mainOwned.store(true, std::memory_order_relaxed);
     prevMainWritten.swap(mainWritten);
     prevMainDepths.swap(mainDepths);
     *leadOut = lead;
@@ -4705,27 +5766,39 @@ struct Egl
 
 bool loadEgl()
 {
-    void* lib = nullptr;
-    for (const char* name : { "libEGL.so.1", "libEGL.so", "libmali.so" })
-        if ((lib = dlopen(name, RTLD_NOW | RTLD_GLOBAL)) != nullptr)
-            break;
-    if (!lib)
-        return false;
-#define NFSU_EGL(field, symbol) s_egl.field = reinterpret_cast<decltype(s_egl.field)>(dlsym(lib, symbol)); \
+    auto tryLoad = [](void* lib) -> bool {
+        auto resolve = [lib](const char* symbol) -> void* {
+            return lib ? dlsym(lib, symbol) : SDL_GL_GetProcAddress(symbol);
+        };
+#define NFSU_EGL(field, symbol) s_egl.field = reinterpret_cast<decltype(s_egl.field)>(resolve(symbol)); \
                                 if (!s_egl.field) return false;
-    NFSU_EGL(GetCurrentDisplay, "eglGetCurrentDisplay")
-    NFSU_EGL(GetCurrentContext, "eglGetCurrentContext")
-    NFSU_EGL(QueryContext, "eglQueryContext")
-    NFSU_EGL(ChooseConfig, "eglChooseConfig")
-    NFSU_EGL(CreateContext, "eglCreateContext")
-    NFSU_EGL(DestroyContext, "eglDestroyContext")
-    NFSU_EGL(MakeCurrent, "eglMakeCurrent")
-    NFSU_EGL(QueryString, "eglQueryString")
-    NFSU_EGL(CreatePbufferSurface, "eglCreatePbufferSurface")
-    NFSU_EGL(DestroySurface, "eglDestroySurface")
-    NFSU_EGL(GetError, "eglGetError")
+        NFSU_EGL(GetCurrentDisplay, "eglGetCurrentDisplay")
+        NFSU_EGL(GetCurrentContext, "eglGetCurrentContext")
+        NFSU_EGL(QueryContext, "eglQueryContext")
+        NFSU_EGL(ChooseConfig, "eglChooseConfig")
+        NFSU_EGL(CreateContext, "eglCreateContext")
+        NFSU_EGL(DestroyContext, "eglDestroyContext")
+        NFSU_EGL(MakeCurrent, "eglMakeCurrent")
+        NFSU_EGL(QueryString, "eglQueryString")
+        NFSU_EGL(CreatePbufferSurface, "eglCreatePbufferSurface")
+        NFSU_EGL(DestroySurface, "eglDestroySurface")
+        NFSU_EGL(GetError, "eglGetError")
 #undef NFSU_EGL
-    return true;
+        return s_egl.GetCurrentDisplay() != EGL_NO_DISPLAY && s_egl.GetCurrentContext() != EGL_NO_CONTEXT;
+    };
+    if (tryLoad(nullptr))
+        return true;
+    const char* envDriver = getenv("SDL_VIDEO_EGL_DRIVER");
+    const char* candidates[] = { envDriver, "libEGL.so", "libMali.so", "libmali.so", "libEGL.so.1" };
+    for (const char* name : candidates)
+    {
+        if (!name || !*name)
+            continue;
+        if (void* lib = dlopen(name, RTLD_NOW | RTLD_GLOBAL))
+            if (tryLoad(lib))
+                return true;
+    }
+    return false;
 }
 
 }
@@ -4798,8 +5871,17 @@ void Device::Impl::shutdownAux()
         if (f.ownDepth)
             gl.DeleteRenderbuffers(1, &f.ownDepth);
     }
-    for (auto& sm : c.samplerObjects)
-        gl.DeleteSamplers(1, &sm.second);
+    for (const auto& v : c.vaos)
+        gl.DeleteVertexArrays(1, &v.second);
+    c.vaos.clear();
+    for (GLuint& sm : c.samplerObjects)
+        if (sm)
+        {
+            gl.DeleteSamplers(1, &sm);
+            sm = 0;
+        }
+    c.lastProgram = nullptr;
+    c.lastProgramKey = ~0u;
     if (c.copyFramebuffers[0])
         gl.DeleteFramebuffers(2, c.copyFramebuffers);
     s_egl.MakeCurrent(eglDisplay, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
@@ -4848,6 +5930,25 @@ void Device::Impl::waitFence(GLsync fence, const char* what, uint32_t frame)
                  (ticksUs() - start) / 1e6);
 }
 
+void Device::Impl::consumeAuxFence()
+{
+    if (!pendingAuxFence)
+        return;
+    const uint64_t w0 = (statsOn || hitchOn) ? ticksUs() : 0;
+    waitFence(pendingAuxFence, "second context", pendingAuxFrame);
+    const uint64_t wUs = (statsOn || hitchOn) ? ticksUs() - w0 : 0;
+    if (statsOn)
+        cx().stats.waitAuxUs += wUs;
+    if (hitchOn)
+        hitchWaitUs += wUs;
+    gl.DeleteSync(pendingAuxFence);
+    pendingAuxFence = nullptr;
+    for (GLuint& name : cx().state.textures)
+        name = ~0u;
+    for (const Texture*& t : cx().lastBoundTex)
+        t = nullptr;
+}
+
 // Second context: until the main context has drawn a frame, and its draws on the GPU.
 // With NFSU_GLES_LOCK the test lock (gate) is released for the wait for the main thread and taken again for the
 // fence wait: on llvmpipe that flushes this context.
@@ -4888,22 +5989,77 @@ void Device::Impl::auxRun()
     gl.Disable(GL_SCISSOR_TEST);
     gl.Disable(GL_STENCIL_TEST);
     logInfo("gles: second context running");
+    bool auxIdleBackoff = false;
     while (true)
     {
         render::Frame* frame = nullptr;
+        bool auxIdle = false;
         {
             LockGuard guard(lock);
             while (running && !jobCount)
-                auxWake.wait();
+            {
+                if (early && earlyCount.load(std::memory_order_relaxed) && !auxIdleBackoff)
+                {
+                    auxIdle = true;
+                    break;
+                }
+                if (early)
+                {
+                    auxWake.waitFor(20);
+                    auxIdleBackoff = false;
+                }
+                else
+                {
+                    auxWake.wait();
+                }
+            }
             if (!running)
                 break;
-            frame = jobs[jobFirst];
-            jobFirst = (jobFirst + 1) % Slots;
-            --jobCount;
+            if (!auxIdle)
+            {
+                auxIdleBackoff = false;
+                frame = jobs[jobFirst];
+                jobFirst = (jobFirst + 1) % Slots;
+                --jobCount;
+            }
         }
-        const uint64_t start = statsOn ? ticksUs() : 0;
-        if (frame->resolve)
+        if (auxIdle)
+        {
+            std::unique_lock<std::mutex> gate(glTestMutex, std::defer_lock);
+            if (glTestLock)
+                gate.lock();
+            const uint32_t done = earlyWork(ticksUs() + 10000, true);
+            {
+                std::lock_guard<std::mutex> guard(earlyMutex);
+                ++earlyStats.idleRounds;
+            }
+            auxIdleBackoff = done == 0;
+            continue;
+        }
+        const uint64_t wallStart = ticksUs();
+        const uint64_t start = statsOn ? wallStart : 0;
+        uint64_t t0 = start;
+        if (pipePreResolve)
+        {
+            Slot& slot = slots[frame->index % Slots];
+            if (!slot.preResolved.load(std::memory_order_acquire))
+            {
+                LockGuard guard(pipeResolveMutex);
+                while (__atomic_load_n(&running, __ATOMIC_RELAXED) && !pipeResolveStop
+                       && !slot.preResolved.load(std::memory_order_acquire))
+                    pipeResolveDone.wait();
+            }
+        }
+        else if (frame->resolve)
+        {
             frame->resolve(*frame);
+        }
+        if (statsOn)
+        {
+            const uint64_t t1 = ticksUs();
+            auxStats.resolveUs += t1 - t0;
+            t0 = t1;
+        }
         Garbage garbage = takeGarbage();
         std::unique_lock<std::mutex> gate(glTestMutex, std::defer_lock);
         if (glTestLock)
@@ -4913,23 +6069,53 @@ void Device::Impl::auxRun()
         // its textures anew.
         for (GLuint& name : cx().state.textures)
             name = ~0u;
+        for (const Texture*& t : cx().lastBoundTex)
+            t = nullptr;
+        const uint32_t upBefore = auxUploads;
         prepareFrame(*frame);
+        const bool uploaded = (auxUploads != upBefore);
+        if (statsOn)
+        {
+            const uint64_t t1 = ticksUs();
+            auxStats.prepUs += t1 - t0;
+            t0 = t1;
+        }
         bool mainWritesVersioned = false, newVersions = false;
         uint32_t lead = 0;
         const uint32_t split = planSplit(*frame, &lead, &mainWritesVersioned, &newVersions);
+        if (statsOn)
+        {
+            const uint64_t t1 = ticksUs();
+            auxStats.planUs += t1 - t0;
+        }
+        GLsync uploadFence = nullptr;
+        if (split && (uploaded || newVersions) && pipeDeferWait)
+        {
+            uploadFence = gl.FenceSync(SyncGpuCommandsComplete, 0);
+            gl.Flush();
+        }
         GLsync fence = nullptr;
         if (split)
         {
-            uint32_t need = frame->index > 2 ? frame->index - 2 : 0;
+            uint32_t need = frame->index > 3 ? frame->index - 3 : 0;
             need = std::max(need, waitMainFor);
             if (newVersions)
                 need = std::max(need, frame->index - 1);
+            const uint64_t w0 = statsOn ? ticksUs() : 0;
             waitMain(need, gate);
+            const uint64_t w1 = statsOn ? ticksUs() : 0;
+            if (statsOn)
+                auxStats.waitMainUs += w1 - w0;
             drawScenes(*frame, lead, split);
+            if (statsOn)
+                auxStats.drawScenesUs += ticksUs() - w1;
         }
         // The uploads, and the reflections when drawn, before the main context's draws of the frame.
+        const uint64_t fl0 = statsOn ? ticksUs() : 0;
         fence = gl.FenceSync(SyncGpuCommandsComplete, 0);
         gl.Flush();
+        if (statsOn)
+            auxStats.flushUs += ticksUs() - fl0;
         if (gate.owns_lock())
             gate.unlock();
         waitMainFor = mainWritesVersioned ? frame->index : 0;
@@ -4944,11 +6130,17 @@ void Device::Impl::auxRun()
             if (auxStats.frames == 120)
             {
                 const double n = auxStats.frames;
-                logInfo("gles: second context per frame: %.1f ms (resolve, uploads, reflections), %.0f draws in %.1f "
-                        "scenes; %u of %u frames had reflections drawn here", auxStats.us / n / 1000.0,
-                        auxStats.draws / n, auxStats.scenes / n, unsigned(auxStats.pipelined),
-                        unsigned(auxStats.frames));
+                logInfo("gles: second context per frame: %.1f ms (res %.1f prep %.1f plan %.1f waitM %.1f copy %.1f "
+                        "draws %.1f [%.1fus call] flush %.1f), %.0f draws in %.1f scenes; %u of %u frames had reflections drawn here (balanced %u/%u)",
+                        auxStats.us / n / 1000.0, auxStats.resolveUs / n / 1000.0, auxStats.prepUs / n / 1000.0,
+                        auxStats.planUs / n / 1000.0, auxStats.waitMainUs / n / 1000.0,
+                        auxStats.copyTexUs / n / 1000.0, auxStats.drawScenesUs / n / 1000.0,
+                        auxCtx.stats.draws ? auxCtx.stats.drawCallUs / double(auxCtx.stats.draws) : 0.0,
+                        auxStats.flushUs / n / 1000.0, auxStats.draws / n, auxStats.scenes / n,
+                        unsigned(auxStats.pipelined), unsigned(auxStats.frames),
+                        unsigned(auxStats.balanced), unsigned(auxStats.frames));
                 auxStats = {};
+                auxCtx.stats = Stats();
             }
         }
         {
@@ -4957,12 +6149,20 @@ void Device::Impl::auxRun()
             h.frame = frame;
             h.lead = lead;
             h.split = split;
+            h.uploadFence = uploadFence;
             h.fence = fence;
             h.textures = std::move(garbage.textures);
             h.renderbuffers = std::move(garbage.renderbuffers);
             h.buffers = std::move(garbage.buffers);
             ++handoffCount;
             wake.signal();
+        }
+        if (early && earlyCount.load(std::memory_order_relaxed) && (ticksUs() - wallStart) < 22000)
+        {
+            std::unique_lock<std::mutex> drainGate(glTestMutex, std::defer_lock);
+            if (glTestLock)
+                drainGate.lock();
+            earlyWork(ticksUs() + 2000, false);
         }
     }
     shutdownAux();
@@ -4981,6 +6181,7 @@ void Device::Impl::present(GLuint texture, uint32_t width, uint32_t height, floa
     }
     bindFramebuffer(windowFbo);
     setViewport(0, 0, GLint(displayW), GLint(displayH));
+    cx().lastDrawViewport = 0xffff;
     setColorMask(0xf);
     setDepth(false, false, GL_ALWAYS);
     setBlend(false, GL_ONE, GL_ZERO, GL_ONE, GL_ZERO);
@@ -5001,12 +6202,13 @@ void Device::Impl::present(GLuint texture, uint32_t width, uint32_t height, floa
     float gamma;
     memcpy(&gamma, &bits, sizeof(gamma));
     gl.Uniform1f(blitGamma, gamma > 0.0f ? 1.0f / gamma : 1.0f);
-    bindTexture(0, GL_TEXTURE_2D, texture);
+    bindTexture(0, GL_TEXTURE_2D, texture, true);
     if (pipeline)
         bindSampler(0, 0);
     // Top of the screen (y = 1) reads row 0.
     const float quad[16] = { -1.0f, -1.0f, 0.0f, v1,   1.0f, -1.0f, u1, v1,
                              -1.0f,  1.0f, 0.0f, 0.0f, 1.0f,  1.0f, u1, 0.0f };
+    bindVao(0);
     bindArray(0);
     setArrays(3);
     cx().inputs[0] = cx().inputs[1] = Input{};
@@ -5027,7 +6229,7 @@ void Device::Impl::presentLayer(const Present& image)
             if (!stale.empty())
             {
                 const int y0 = stale.y0, y1 = std::min(stale.y1, int(image.height));
-                bindTexture(0, GL_TEXTURE_2D, layerTexture);
+                bindTexture(0, GL_TEXTURE_2D, layerTexture, true);
                 if (y1 > y0)
                     gl.TexSubImage2D(GL_TEXTURE_2D, 0, 0, y0, WindowStride, y1 - y0, GL_RGB, GL_UNSIGNED_SHORT_5_6_5,
                                      &layerMaster[size_t(y0) * WindowStride]);
@@ -5052,13 +6254,13 @@ void Device::Impl::drawKeyboard()
     if (!imeTexture)
     {
         gl.GenTextures(1, &imeTexture);
-        bindTexture(0, GL_TEXTURE_2D, imeTexture);
+        bindTexture(0, GL_TEXTURE_2D, imeTexture, true);
         gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
         gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
         gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
         gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
     }
-    bindTexture(0, GL_TEXTURE_2D, imeTexture);
+    bindTexture(0, GL_TEXTURE_2D, imeTexture, true);
     if (pipeline)
         bindSampler(0, 0);
     if (version != imeVersion && imePixels.size() >= size_t(width) * height)
@@ -5086,6 +6288,7 @@ void Device::Impl::drawKeyboard()
     useProgram(overlayProgram);
     const float quad[16] = { -1.0f, -1.0f, 0.0f, 1.0f,   1.0f, -1.0f, 1.0f, 1.0f,
                              -1.0f,  1.0f, 0.0f, 0.0f,   1.0f,  1.0f, 1.0f, 0.0f };
+    bindVao(0);
     bindArray(0);
     setArrays(3);
     cx().inputs[0] = cx().inputs[1] = Input{};
@@ -5233,8 +6436,10 @@ void Device::Impl::drawFps(bool gameFrame)
         else
             snprintf(text, sizeof(text), " -- FPS");
         fpsPixels.assign(size_t(Width) * Height, 0xA0000000u);
-        ime::drawText(fpsPixels.data(), Width, Height, 2, 2, text, 1, fps >= 29.5f ? 0xFF60FF60u
-                                                                           : fps >= 19.5f ? 0xFF40E0FFu : 0xFF6060FFu);
+        const float goal = float(targetFps.load(std::memory_order_relaxed));
+        const uint32_t color = fps >= goal - std::max(0.5f, goal * 0.05f) ? 0xFF60FF60u
+                             : fps >= goal * 0.65f ? 0xFF40E0FFu : 0xFF6060FFu;
+        ime::drawText(fpsPixels.data(), Width, Height, 2, 2, text, 1, color);
         fpsFrames = 0;
         fpsSince = now;
         fpsDirty = true;
@@ -5242,7 +6447,7 @@ void Device::Impl::drawFps(bool gameFrame)
     if (!fpsTexture)
     {
         gl.GenTextures(1, &fpsTexture);
-        bindTexture(0, GL_TEXTURE_2D, fpsTexture);
+        bindTexture(0, GL_TEXTURE_2D, fpsTexture, true);
         gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
         gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
         gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
@@ -5250,7 +6455,7 @@ void Device::Impl::drawFps(bool gameFrame)
         gl.TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, Width, Height, 0, GL_RGBA, GL_UNSIGNED_BYTE, fpsPixels.data());
         fpsDirty = false;
     }
-    bindTexture(0, GL_TEXTURE_2D, fpsTexture);
+    bindTexture(0, GL_TEXTURE_2D, fpsTexture, true);
     if (pipeline)
         bindSampler(0, 0);
     if (fpsDirty)
@@ -5269,6 +6474,7 @@ void Device::Impl::drawFps(bool gameFrame)
     useProgram(overlayProgram);
     const float quad[16] = { -1.0f, -1.0f, 0.0f, 1.0f,   1.0f, -1.0f, 1.0f, 1.0f,
                              -1.0f,  1.0f, 0.0f, 0.0f,   1.0f,  1.0f, 1.0f, 0.0f };
+    bindVao(0);
     bindArray(0);
     setArrays(3);
     cx().inputs[0] = cx().inputs[1] = Input{};
@@ -5339,7 +6545,7 @@ bool Device::Impl::startPresenter()
     eglDisplay = display;
     // The display images, the window's size and format.
     const uint32_t w = displayWidth(), h = displayHeight();
-    for (uint32_t i = 0; i < PresentImages; ++i)
+    for (uint32_t i = 0; i < presentImageCount; ++i)
     {
         DisplayImage& d = displayImages[i];
         gl.GenTextures(1, &d.texture);
@@ -5361,8 +6567,11 @@ bool Device::Impl::startPresenter()
     gl.BindFramebuffer(GL_FRAMEBUFFER, 0);
     forgetState(cx());
     gl.Finish();
-    presenterThread = new Thread("present", &Impl::presenterEntry, this, Thread::PriorityHigh, 256 * 1024,
-                                 cores::mask(cores::Audio));
+    const int presMask = Config::getBool("gles_presenter_unpinned", true)
+                       ? (Thread::Cpu0 | Thread::Cpu1 | Thread::Cpu2 | Thread::Cpu3)
+                       : cores::mask(cores::Helper);
+    const int presPrio = Config::getBool("linux_thread_nice", true) ? 0 : Thread::PriorityHigh;
+    presenterThread = new Thread("present", &Impl::presenterEntry, this, presPrio, 256 * 1024, presMask);
     presenterThread->start();
     std::unique_lock<std::mutex> guard(queueMutex);
     queueFree.wait(guard, [this] { return presenterStarted != 0; });
@@ -5373,7 +6582,7 @@ bool Device::Impl::startPresenter()
         logInfo("gles: gles_present_queue: the presenter cannot take the window: off");
         return false;
     }
-    logInfo("gles: gles_present_queue on: %u display images, a presenter thread swaps (%s)", unsigned(PresentImages),
+    logInfo("gles: gles_present_queue on: %u display images, a presenter thread swaps (%s)", unsigned(presentImageCount),
             renderSurface ? "render context on a pbuffer" : "render context surfaceless");
     return true;
 }
@@ -5437,6 +6646,10 @@ int Device::Impl::presenterEntry(void* self)
 // Presenter: each queued image, after its fence, drawn to the window and swapped at its interval.
 void Device::Impl::presenterRun()
 {
+#ifdef __linux__
+    if (Config::getBool("linux_thread_nice", true))
+        prctl(PR_SET_TIMERSLACK, 1, 0, 0, 0);
+#endif
     const bool current = SDL_GL_MakeCurrent(window, presenterContext) == 0;
     GLuint program = 0;
     if (current)
@@ -5472,11 +6685,16 @@ void Device::Impl::presenterRun()
     gl.EnableVertexAttribArray(1);
     gl.VertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 16, quad);
     gl.VertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 16, quad + 2);
-    uint32_t interval = 0;
+    int interval = -1;
+    int actualInterval = -1;
+    uint64_t lastSwapUs = 0;
+    uint64_t nextSwapUs = 0;
+    uint32_t lastFps = 0;
     std::unique_lock<std::mutex> gate(glTestMutex, std::defer_lock);
     while (true)
     {
         Queued q;
+        size_t qDepth = 0;
         {
             std::unique_lock<std::mutex> guard(queueMutex);
             queueReady.wait(guard, [this] { return presenterStop || !displayQueue.empty(); });
@@ -5484,22 +6702,38 @@ void Device::Impl::presenterRun()
                 break;
             q = displayQueue.front();
             displayQueue.pop_front();
+            qDepth = displayQueue.size();
         }
         // The render thread's draws of the image, on the CPU (as waitFence: the Mali blob's glWaitSync spins).
+        const uint64_t f0 = statsOn ? ticksUs() : 0;
         for (int tries = 0; tries < 40; ++tries)
         {
             const GLenum r = gl.ClientWaitSync(q.fence, SyncFlushCommands, 50000000ull);
             if (r == AlreadySignaled || r == ConditionSatisfied || r == WaitFailed)
                 break;
         }
+        if (statsOn)
+        {
+            const uint32_t fUs = uint32_t(ticksUs() - f0);
+            presenterWaitUs.fetch_add(fUs, std::memory_order_relaxed);
+            uint32_t prevMax = presenterWaitMaxUs.load(std::memory_order_relaxed);
+            while (fUs > prevMax && !presenterWaitMaxUs.compare_exchange_weak(prevMax, fUs, std::memory_order_relaxed))
+                ;
+        }
         gl.DeleteSync(q.fence);
         if (glTestLock)
             gate.lock();
-        const uint32_t want = q.vblanks >= 2 ? 2 : 1;
+        const uint32_t fps = targetFps.load(std::memory_order_relaxed);
+        const int want = swapIntervalMode >= 0 ? swapIntervalMode
+                       : (presentPace && (paceUs || fps > 30)) ? 0
+                       : (q.vblanks >= 2 ? 2 : 1);
         if (want != interval)
         {
-            if (SDL_GL_SetSwapInterval(int(want)) != 0 && want == 2)
-                SDL_GL_SetSwapInterval(1);
+            int rc = SDL_GL_SetSwapInterval(want);
+            if (rc != 0 && want == 2)
+                rc = SDL_GL_SetSwapInterval(1);
+            actualInterval = SDL_GL_GetSwapInterval();
+            logInfo("gles: presenter swap interval %d (rc=%d, actual=%d)", want, rc, actualInterval);
             interval = want;
         }
         gl.BindFramebuffer(GL_FRAMEBUFFER, 0);
@@ -5523,9 +6757,95 @@ void Device::Impl::presenterRun()
             }
         }
         GLsync shown = gl.FenceSync(SyncGpuCommandsComplete, 0);
+        gl.Flush();
         if (gate.owns_lock())
             gate.unlock();
+        if (presentPace && lastSwapUs)
+        {
+            if (fps <= 30)
+            {
+                nextSwapUs = 0;
+                if (paceUs && q.vblanks >= 2)
+                {
+                    uint32_t wantPace = paceUs;
+                    if (paceAdaptive && presentImageCount >= 6)
+                    {
+                        if (qDepth <= 1)
+                            wantPace = std::max(wantPace, 32100u);
+                        else if (qDepth <= 3)
+                            wantPace = std::max(wantPace, 31850u);
+                        else if (qDepth <= 5)
+                            wantPace = std::max(wantPace, 31550u);
+                    }
+                    const uint64_t target = lastSwapUs + wantPace;
+                    while (true)
+                    {
+                        const uint64_t now = ticksUs();
+                        if (now >= target)
+                            break;
+                        const uint64_t rem = target - now;
+#ifndef _WIN32
+                        if (rem > 250)
+                        {
+                            usleep(useconds_t(std::min<uint64_t>(rem - 200, 10000)));
+                            continue;
+                        }
+#else
+                        if (rem > 2000)
+                        {
+                            SDL_Delay(Uint32((rem - 1500) / 1000));
+                            continue;
+                        }
+#endif
+                    }
+                }
+            }
+            else
+            {
+                const uint32_t idealUs = 1000000u / fps;
+                const bool panelCapsIt = (actualInterval >= 1 && refreshUs > 0 && refreshUs >= idealUs - 500u);
+                if (panelCapsIt)
+                {
+                    nextSwapUs = 0;
+                }
+                else
+                {
+                    if (fps != lastFps || !nextSwapUs)
+                        nextSwapUs = lastSwapUs + idealUs;
+                    else
+                        nextSwapUs += idealUs;
+                    const uint64_t now0 = ticksUs();
+                    if (now0 > nextSwapUs + idealUs)
+                        nextSwapUs = now0;
+                    const uint32_t margin = (actualInterval >= 1 && refreshUs > 0)
+                                          ? std::min<uint32_t>(refreshUs / 4u, 1500u) : 0u;
+                    const uint64_t target = nextSwapUs > margin ? nextSwapUs - margin : 0;
+                    while (true)
+                    {
+                        const uint64_t now = ticksUs();
+                        if (now >= target)
+                            break;
+                        const uint64_t rem = target - now;
+#ifndef _WIN32
+                        if (rem > 250)
+                        {
+                            usleep(useconds_t(std::min<uint64_t>(rem - 200, 10000)));
+                            continue;
+                        }
+#else
+                        if (rem > 2000)
+                        {
+                            SDL_Delay(Uint32((rem - 1500) / 1000));
+                            continue;
+                        }
+#endif
+                    }
+                }
+            }
+        }
+        lastFps = fps;
         SDL_GL_SwapWindow(window);
+        lastSwapUs = ticksUs();
         const uint32_t at = perf::now();
         {
             std::lock_guard<std::mutex> guard(queueMutex);
@@ -5603,7 +6923,7 @@ void Device::Impl::reportDisplayed()
     }
     for (size_t i = 0; i < n; ++i)
     {
-        const FrameMeta& m = frameMeta[shown[i].frame % 8];
+        const FrameMeta& m = frameMeta[shown[i].frame % 16];
         const bool known = shown[i].frame && m.frame == shown[i].frame;
         perf::framePresented(shown[i].frame, known ? m.renderUs : 0, 0, known ? m.calls : 0,
                              known ? m.triangles : 0, shown[i].at ? shown[i].at : 1);
@@ -5622,6 +6942,50 @@ void Device::Impl::swap(uint32_t vblanks, bool gameFrame, uint32_t frame)
         queueImage(vblanks, gameFrame ? frame : 0);
         return;
     }
+    const uint32_t fps = targetFps.load(std::memory_order_relaxed);
+    const uint32_t directPaceUs = fps <= 30 ? paceUs : (1000000u / fps);
+    if (directPace && presentPace && directPaceUs && (fps > 30 || vblanks >= 2))
+    {
+        const uint32_t interval = swapIntervalMode >= 0 ? uint32_t(swapIntervalMode) : 0u;
+        if (interval != swapInterval)
+        {
+            const int rc = SDL_GL_SetSwapInterval(int(interval));
+            logInfo("gles: direct swap interval %u (rc=%d, actual=%d)", unsigned(interval), rc,
+                    SDL_GL_GetSwapInterval());
+            swapInterval = interval;
+        }
+        gl.Flush();
+        if (lastDirectSwapUs)
+        {
+            const uint64_t target = lastDirectSwapUs + directPaceUs;
+            while (true)
+            {
+                const uint64_t now = ticksUs();
+                if (now >= target)
+                    break;
+                const uint64_t rem = target - now;
+#ifndef _WIN32
+                if (rem > 250)
+                {
+                    usleep(useconds_t(std::min<uint64_t>(rem - 200, 10000)));
+                    continue;
+                }
+#else
+                if (rem > 2000)
+                {
+                    SDL_Delay(Uint32((rem - 1500) / 1000));
+                    continue;
+                }
+#endif
+            }
+        }
+        const uint32_t start = perf::timed() ? perf::now() : 0;
+        SDL_GL_SwapWindow(window);
+        lastDirectSwapUs = ticksUs();
+        if (perf::timed())
+            perf::add(perf::FlipWait, perf::now() - start);
+        return;
+    }
     const uint32_t interval = vblanks >= 2 ? 2 : 1;
     if (interval != swapInterval)
     {
@@ -5630,6 +6994,15 @@ void Device::Impl::swap(uint32_t vblanks, bool gameFrame, uint32_t frame)
         swapInterval = interval;
     }
     const bool timed = perf::timed();
+    if (gpuProbe && gameFrame && (frame % 60 == 0))
+    {
+        const uint64_t f0 = ticksUs();
+        gl.Finish();
+        const uint32_t fUs = uint32_t(ticksUs() - f0);
+        cx().stats.gpuProbeUs += fUs;
+        cx().stats.gpuProbeMaxUs = std::max(cx().stats.gpuProbeMaxUs, fUs);
+        ++cx().stats.gpuProbeCount;
+    }
     const uint32_t start = timed ? perf::now() : 0;
     SDL_GL_SwapWindow(window);
     if (timed)
@@ -5648,13 +7021,13 @@ void Device::Impl::run()
 {
     current = &mainCtx;
     const bool ok = initGl();
-    {
-        LockGuard guard(lock);
-        started = ok ? 1 : -1;
-        slotFree.broadcast();
-    }
     if (!ok)
     {
+        {
+            LockGuard guard(lock);
+            started = -1;
+            slotFree.broadcast();
+        }
         shutdownGl();
         return;
     }
@@ -5669,8 +7042,19 @@ void Device::Impl::run()
                     "before their first draw, in idle time and the slack after a frame)" : "",
                     spreadDeletes ? " gles_spread_deletes on" : "", refreshUs / 1000.0);
     }
-    if (presentQueueWanted && !pipeline)
+    if (presentQueueWanted)
         presentQueue = startPresenter();
+    if (Config::getBool("linux_thread_nice", true))
+        Thread::setCurrentPriority(Thread::PriorityHigh);
+#ifdef __linux__
+    if (directPace && !presentQueue && Config::getBool("linux_thread_nice", true))
+        prctl(PR_SET_TIMERSLACK, 1, 0, 0, 0);
+#endif
+    {
+        LockGuard guard(lock);
+        started = 1;
+        slotFree.broadcast();
+    }
     uint32_t presents = 0;
     bool idleBackoff = false;
     while (true)
@@ -5682,6 +7066,7 @@ void Device::Impl::run()
         bool repeat = false;
         bool warm = false;
         bool idle = false;
+        const bool mainEarly = early && !pipeline;
         {
             LockGuard guard(lock);
             while (running && !pending && !(pipeline ? handoffCount : jobCount)
@@ -5689,7 +7074,7 @@ void Device::Impl::run()
             {
                 // Nothing to draw: the backlogs (gles_early, gles_spread_deletes), unless the last round found nothing
                 // ready; then a short wait before trying again.
-                const bool backlogged = (early && earlyCount.load(std::memory_order_relaxed))
+                const bool backlogged = (mainEarly && earlyCount.load(std::memory_order_relaxed))
                                      || (spreadDeletes && backlog.size());
                 if (backlogged && !idleBackoff)
                 {
@@ -5759,7 +7144,7 @@ void Device::Impl::run()
             uint32_t done = 0;
             if (spreadDeletes)
                 done += deleteBacklog(until, false);
-            if (early)
+            if (mainEarly)
                 done += earlyWork(until, true);
             ++earlyStats.idleRounds;
             idleBackoff = done == 0;
@@ -5771,7 +7156,8 @@ void Device::Impl::run()
             continue;
         }
         const bool timed = perf::timed() && queued;
-        const uint64_t frameStartUs = ticksUs();
+        const bool observed = queued && (timed || perf::frameObserved());
+        const uint64_t frameStartUs = (timed || early || spreadDeletes) ? ticksUs() : 0;
         const uint32_t start = timed ? perf::now() : 0;
         if (frame)
         {
@@ -5801,22 +7187,59 @@ void Device::Impl::run()
             std::unique_lock<std::mutex> mainGate(glTestMutex, std::defer_lock);
             if (pipeline)
             {
+                const uint64_t drawStart = hitchOn ? ticksUs() : 0;
+                hitchUploadUs = hitchWaitUs = hitchProgramUs = 0;
                 if (glTestLock)
                     mainGate.lock();
                 const Garbage g = { std::move(entry.textures), std::move(entry.renderbuffers),
                                     std::move(entry.buffers) };
                 purgeGarbage(g);
                 deleteGarbage(g);
+                if (entry.uploadFence)
+                {
+                    const uint64_t w0 = (statsOn || hitchOn) ? ticksUs() : 0;
+                    waitFence(entry.uploadFence, "second context upload", frame->index);
+                    const uint64_t wUs = (statsOn || hitchOn) ? ticksUs() - w0 : 0;
+                    if (statsOn)
+                        cx().stats.waitAuxUs += wUs;
+                    if (hitchOn)
+                        hitchWaitUs += wUs;
+                    gl.DeleteSync(entry.uploadFence);
+                    for (GLuint& name : cx().state.textures)
+                        name = ~0u;
+                    for (const Texture*& t : cx().lastBoundTex)
+                        t = nullptr;
+                }
                 if (entry.fence)
                 {
-                    waitFence(entry.fence, "second context", frame->index);
-                    gl.DeleteSync(entry.fence);
+                    if (pipeDeferWait && entry.split)
+                    {
+                        pendingAuxFence = entry.fence;
+                        pendingAuxFrame = frame->index;
+                    }
+                    else
+                    {
+                        const uint64_t w0 = (statsOn || hitchOn) ? ticksUs() : 0;
+                        waitFence(entry.fence, "second context", frame->index);
+                        const uint64_t wUs = (statsOn || hitchOn) ? ticksUs() - w0 : 0;
+                        if (statsOn)
+                            cx().stats.waitAuxUs += wUs;
+                        if (hitchOn)
+                            hitchWaitUs += wUs;
+                        gl.DeleteSync(entry.fence);
+                    }
                 }
-                // Textures the second context uploaded or drew are seen after binding them again (GL shared objects).
-                for (GLuint& name : cx().state.textures)
-                    name = ~0u;
+                if (!entry.uploadFence && !pendingAuxFence)
+                {
+                    // Textures the second context uploaded or drew are seen after binding them again (GL shared objects).
+                    for (GLuint& name : cx().state.textures)
+                        name = ~0u;
+                    for (const Texture*& t : cx().lastBoundTex)
+                        t = nullptr;
+                }
                 drawScenes(*frame, 0, entry.lead);
                 drawScenes(*frame, entry.split, frame->sceneCount);
+                consumeAuxFence();
                 // The second context's later frames wait for this one's draws on the GPU (waitMain).
                 GLsync done = gl.FenceSync(SyncGpuCommandsComplete, 0);
                 gl.Flush();
@@ -5830,6 +7253,16 @@ void Device::Impl::run()
                 }
                 if (old)
                     gl.DeleteSync(old);
+                if (hitchOn)
+                {
+                    const uint64_t total = ticksUs() - drawStart;
+                    const uint64_t other = hitchWaitUs + hitchUploadUs + hitchProgramUs;
+                    perf::renderPart(perf::RenderPlan, uint32_t(hitchWaitUs));
+                    perf::renderPart(perf::RenderUploadWait, uint32_t(hitchUploadUs));
+                    perf::renderPart(perf::RenderScenes, uint32_t(total > other ? total - other : 0));
+                    perf::renderPart(perf::RenderSceneCount, frame->sceneCount);
+                    perf::renderPart(perf::RenderDrawCount, frame->drawCount);
+                }
             }
             else if (split)
             {
@@ -5853,9 +7286,9 @@ void Device::Impl::run()
                 drawFrame(*frame);
             }
             lap(cx().stats.drawFrameUs);
-            // GL errors of the frame's draws: the first 16 in the log.
+            // GL errors of the frame's draws: the first 16 in the log (when timing_log is enabled).
             static uint32_t s_glErrors = 0;
-            if (s_glErrors < 16)
+            if (statsOn && s_glErrors < 16)
                 for (GLenum e = gl.GetError(); e != GL_NO_ERROR && s_glErrors < 16; e = gl.GetError())
                     logError("gles: GL error 0x%04x in frame %u", unsigned(e), unsigned(frame->index)), ++s_glErrors;
             Slot& slot = slots[frame->index % Slots];
@@ -5875,6 +7308,11 @@ void Device::Impl::run()
             const uint64_t swapStart = ticksUs();
             const uint32_t workUs = uint32_t(swapStart - frameStartUs) - std::min(uint32_t(swapStart - frameStartUs),
                                                                                     acquireWaitUs);
+            if (statsOn && presentQueue)
+            {
+                cx().stats.acquireUs += acquireWaitUs;
+                cx().stats.acquireMaxUs = std::max(cx().stats.acquireMaxUs, acquireWaitUs);
+            }
             acquireWaitUs = 0;
             swap(vblanks, true, index);
             if (hitchOn)
@@ -5906,15 +7344,38 @@ void Device::Impl::run()
                 std::string passes;
                 for (const auto& e : cx().stats.passDraws)
                 {
-                    char part[80];
-                    snprintf(part, sizeof(part), "%s%s %.0f", passes.empty() ? "" : ", ", e.first.c_str(),
-                             e.second / n);
+                    char part[96];
+                    const auto usIt = cx().stats.passUs.find(e.first);
+                    if (usIt != cx().stats.passUs.end() && usIt->second > 0)
+                        snprintf(part, sizeof(part), "%s%s %.0f (%.2f ms)", passes.empty() ? "" : ", ",
+                                 e.first.c_str(), e.second / n, usIt->second / n / 1000.0);
+                    else
+                        snprintf(part, sizeof(part), "%s%s %.0f", passes.empty() ? "" : ", ", e.first.c_str(),
+                                 e.second / n);
                     passes += part;
                 }
                 logInfo("gles: per draw: uniform calls %.2f (%.2f skipped as unchanged), attribute pointers %.2f "
-                        "(%.2f skipped) | draws per frame by pass: %s", cx().stats.uniformCalls / draws,
+                        "(%.2f skipped), merged static %.1f/frame | draws per frame by pass: %s", cx().stats.uniformCalls / draws,
                         cx().stats.uniformSkips / draws, cx().stats.pointerCalls / draws, cx().stats.pointerSkips / draws,
-                        passes.c_str());
+                        cx().stats.mergedStaticDraws / n, passes.c_str());
+                if (cx().stats.gpuProbeCount)
+                {
+                    logInfo("gles: gpu_probe: glFinish avg %.2f ms (max %.2f ms, n=%u)",
+                            cx().stats.gpuProbeUs / double(cx().stats.gpuProbeCount) / 1000.0,
+                            cx().stats.gpuProbeMaxUs / 1000.0, unsigned(cx().stats.gpuProbeCount));
+                }
+                if (presentQueue)
+                {
+                    logInfo("gles: present_queue: acquire avg %.2f ms (max %.2f ms), presenter fence avg %.2f ms (max %.2f ms)",
+                            cx().stats.acquireUs / n / 1000.0, cx().stats.acquireMaxUs / 1000.0,
+                            presenterWaitUs.exchange(0) / n / 1000.0, presenterWaitMaxUs.exchange(0) / 1000.0);
+                }
+                if (pipeline)
+                {
+                    logInfo("gles: pipeline main: waitAux avg %.2f ms, main VAOs %u, aux VAOs %u",
+                            cx().stats.waitAuxUs / n / 1000.0, unsigned(cx().vaos.size()),
+                            unsigned(auxCtx.vaos.size()));
+                }
                 if (createdPrograms)
                 {
                     logInfo("gles: programs created since the last line: %u, %.1f ms in all, longest %.1f ms; %u in all",
@@ -5925,7 +7386,12 @@ void Device::Impl::run()
                 }
                 if (early || spreadDeletes)
                 {
-                    const EarlyStats& e = earlyStats;
+                    EarlyStats e;
+                    {
+                        std::lock_guard<std::mutex> guard(earlyMutex);
+                        e = earlyStats;
+                        earlyStats = EarlyStats();
+                    }
                     logInfo("gles: off the frames since the last line: %u textures and %u static buffers made early "
                             "(%.1f MB decoded, %.1f ms, longest %.1f ms, %u queued), %u GL objects deleted (%.1f ms, "
                             "%u waiting); %u idle rounds, %u slack rounds (%.1f ms)", unsigned(e.textures),
@@ -5933,7 +7399,6 @@ void Device::Impl::run()
                             unsigned(earlyCount.load()), unsigned(e.deletes), e.deleteUs / 1000.0,
                             unsigned(backlog.size()), unsigned(e.idleRounds), unsigned(e.slackRounds),
                             e.slackUs / 1000.0);
-                    earlyStats = EarlyStats();
                 }
                 if (split && splitStats.frames)
                 {
@@ -5957,8 +7422,14 @@ void Device::Impl::run()
                     if (staticBuffers)
                         logInfo("gles: static buffers per frame: %.0f draws from GL buffers, %.1f vertex array binds, %.2f "
                                 "new vertex arrays (%u in all), %.1f KB uploaded", splitStats.staticDraws / f,
-                                splitStats.vaoBinds / f, splitStats.vaoCreates / f, unsigned(vaos.size()),
+                                splitStats.vaoBinds / f, splitStats.vaoCreates / f, unsigned(cx().vaos.size()),
                                 splitStats.staticBytes / f / 1024.0);
+                    logInfo("gles: split replay GL calls/frame: programs %.1f, fbos %.1f, vaos %.1f, tex %.1f, samp %.1f, "
+                            "uniforms %.1f, pixel %.1f, drawElem %.0f, drawArr %.0f, static %.0f | batch2d_rm %.1f, sort_runs %.1f",
+                            splitStats.programBinds / f, splitStats.fboBinds / f, splitStats.vaoBinds / f,
+                            splitStats.texBinds / f, splitStats.samplerBinds / f, splitStats.uniformCalls / f,
+                            splitStats.pixelCalls / f, splitStats.drawElements / f, splitStats.drawArrays / f,
+                            splitStats.staticDraws / f, splitStats.batched2dRemoved / f, splitStats.sortedOpaqueRuns / f);
                     splitStats = SplitStats();
                     auxCtx.stats = Stats();
                 }
@@ -6068,14 +7539,15 @@ void Device::Impl::run()
                 }
                 cx().stats = Stats();
             }
-            if (timed)
+            if (observed)
             {
-                const uint32_t renderUs = perf::now() - start;
-                perf::add(perf::Render, renderUs);
+                const uint32_t renderUs = timed ? perf::now() - start : 0;
+                if (timed)
+                    perf::add(perf::Render, renderUs);
                 if (presentQueue)
                 {
                     // At the times the presenter showed the images (this one or the ones before).
-                    frameMeta[index % 8] = FrameMeta{ index, renderUs, calls, triangles };
+                    frameMeta[index % 16] = FrameMeta{ index, renderUs, calls, triangles };
                     reportDisplayed();
                 }
                 else
@@ -6092,10 +7564,10 @@ void Device::Impl::run()
             presentLayer(image);
             swap(1);
             shown = image;
-            if (timed && presentQueue)
+            if (observed && presentQueue)
                 reportDisplayed();
-            else if (timed)
-                perf::framePresented(0, perf::now() - start, 0, 0, 0);
+            else if (observed)
+                perf::framePresented(0, timed ? perf::now() - start : 0, 0, 0, 0);
         }
         if (++presents == 1)
             logInfo("gles: first image shown");
@@ -6139,22 +7611,44 @@ bool Device::init()
     // Off by default: on the RG34XX's Mali-G31 they cost more in uploads than they save (docs/PERF_60FPS_PLAN.md).
     impl.vbo = Config::getBool("gles_vbo", false);
     impl.statsOn = Config::getBool("timing_log", false);
+    impl.gpuProbe = Config::getBool("gpu_probe", false);
     impl.hitchOn = perf::hitch();
     impl.ubo = Config::getBool("gles_ubo", false);
-    impl.pipeline = Config::getBool("gles_pipeline", false);
+    impl.pipeline = Config::getBool("gles_pipeline", true);
+    impl.pipeSkipCopy = Config::getBool("gles_pipe_skip_copy", true);
+    impl.pipePreResolve = Config::getBool("gles_pipe_preresolve", true);
+    impl.pipeBalance = Config::getBool("gles_pipe_balance", true);
+    impl.pipeDeferWait = Config::getBool("gles_pipe_defer_wait", true);
+    impl.fastDraw = Config::getBool("gles_fast_draw", true);
+    impl.flushFbo = Config::getBool("gles_flush_fbo", false);
     impl.worldBatchTest = Config::getBool("world_batch_test", false);
     impl.worldBatch = Config::getBool("world_batch", false);
-    // On by default: about 10% more frames in a race on the RG34XX, a third as many missed vblanks
-    // (docs/PERF_60FPS_PLAN.md). gles_split=off draws on the render thread alone.
-    impl.split = Config::getBool("gles_split", true);
-    impl.staticBuffers = Config::getBool("gles_static", false);
+    // gles_pipeline is on by default; gles_split=on draws via the single-context split replay instead.
+    impl.split = Config::getBool("gles_split", false);
+    impl.staticBuffers = Config::getBool("gles_static", true);
+    impl.batch2d = Config::getBool("gles_batch_2d", true);
+    impl.sortOpaque = Config::getBool("gles_sort_opaque", true);
+    impl.fastBind = Config::getBool("gles_fast_bind", true);
+    impl.mergeStatic = Config::getBool("gles_merge_static", true);
+    if (impl.split && impl.batch2d)
+        impl.splitBatchVerts.resize(Impl::SplitBatchCap);
     // The frame-time spikes (docs/PERF_60FPS_PLAN.md, "1% lows"). gles_early and gles_spread_deletes are on by
     // default: on the R36S they took every race hitch over 60 ms away (worst frame ~180 ms to ~58 ms).
-    // gles_present_queue stays off: it did not start on the R36S (its EGL lookup).
     impl.early = Config::getBool("gles_early", true);
     impl.earlyMinFreeMb = uint32_t(std::max(0, Config::getInt("gles_early_min_free_mb", 160)));
     impl.spreadDeletes = Config::getBool("gles_spread_deletes", true);
-    impl.presentQueueWanted = Config::getBool("gles_present_queue", false);
+    impl.presentQueueWanted = Config::getBool("gles_present_queue", true);
+    impl.presentImageCount = uint32_t(std::max(2, std::min<int>(Impl::MaxPresentImages,
+                                                                 Config::getInt("gles_present_images", 2))));
+    impl.presentPace = Config::getBool("gles_present_pace", true);
+    impl.directPace = Config::getBool("gles_direct_pace", false);
+    impl.paceUs = uint32_t(std::max(0, Config::getInt("gles_pace_us", 31200)));
+    impl.paceAdaptive = Config::getBool("gles_pace_adaptive", true);
+    impl.swapIntervalMode = Config::getInt("gles_swap_interval", -1);
+    const int rawFps = Config::getInt("frame_rate", 30);
+    const uint32_t normFps = rawFps <= 45 ? 30u : rawFps <= 75 ? 60u : rawFps <= 105 ? 90u : 120u;
+    impl.targetFps.store(normFps, std::memory_order_relaxed);
+    logInfo("gles: target frame rate %u fps", unsigned(normFps));
     if (impl.split)
         impl.pipeline = impl.vbo = impl.ubo = impl.worldBatch = impl.worldBatchTest = false;
     if (impl.worldBatch)
@@ -6209,7 +7703,8 @@ bool Device::init()
     writeTexture(impl.black, 0, 0, texel, 4);
 
     impl.running = true;
-    impl.thread = new Thread("render", &Impl::threadEntry, m_impl, Thread::PriorityHigh, 256 * 1024,
+    const int renderPrio = Config::getBool("linux_thread_nice", true) ? 0 : Thread::PriorityHigh;
+    impl.thread = new Thread("render", &Impl::threadEntry, m_impl, renderPrio, 256 * 1024,
                              cores::renderMask());
     impl.thread->start();
     {
@@ -6224,14 +7719,25 @@ bool Device::init()
     }
     if (impl.pipeline)
     {
+        if (impl.pipePreResolve)
+        {
+            const int prepMask = Config::getBool("unpin_light_threads", true)
+                               ? (Thread::Cpu0 | Thread::Cpu1 | Thread::Cpu2 | Thread::Cpu3)
+                               : cores::mask(cores::Helper);
+            const int prepPrio = Config::getBool("linux_thread_nice", true)
+                               ? (Thread::PriorityNormal - 16) : Thread::PriorityHigh;
+            impl.pipeResolveThread = new Thread("gles_prep", &Impl::pipeResolveEntry, m_impl, prepPrio,
+                                                256 * 1024, prepMask);
+            impl.pipeResolveThread->start();
+        }
         impl.auxThread = new Thread("render2", &Impl::auxEntry, m_impl, Thread::PriorityHigh, 256 * 1024,
-                                    cores::mask(cores::Helper));
+                                    cores::mask(cores::Audio));
         impl.auxThread->start();
     }
     if (impl.split)
     {
         impl.splitThread = new Thread("gles_plan", &Impl::splitEntry, m_impl, Thread::PriorityHigh, 256 * 1024,
-                                      cores::mask(cores::Helper));
+                                      cores::mask(cores::Audio));
         impl.splitThread->start();
     }
     logInfo("gles device ready: display %dx%d", width, height);
@@ -6251,6 +7757,18 @@ void Device::shutdown()
             impl.wake.signal();
             impl.auxWake.broadcast();
             impl.mainDone.broadcast();
+        }
+        if (impl.pipeResolveThread)
+        {
+            {
+                LockGuard guard(impl.pipeResolveMutex);
+                impl.pipeResolveStop = true;
+                impl.pipeResolveWake.broadcast();
+                impl.pipeResolveDone.broadcast();
+            }
+            impl.pipeResolveThread->join();
+            delete impl.pipeResolveThread;
+            impl.pipeResolveThread = nullptr;
         }
         if (impl.auxThread)
         {
@@ -6324,6 +7842,16 @@ void Device::toggleFps()
     logInfo("gles: frame rate meter %s", on ? "on" : "off");
 }
 
+void Device::setTargetFps(uint32_t fps)
+{
+    const uint32_t norm = fps <= 45u ? 30u : fps <= 75u ? 60u : fps <= 105u ? 90u : 120u;
+    if (!m_impl)
+        return;
+    const uint32_t prev = m_impl->targetFps.exchange(norm, std::memory_order_relaxed);
+    if (prev != norm)
+        logInfo("gles: target frame rate %u fps", unsigned(norm));
+}
+
 void Device::setGamma(float gamma)
 {
     uint32_t bits;
@@ -6359,23 +7887,27 @@ void Device::Impl::destroy(const Pending& p)
         Texture* t = static_cast<Texture*>(p.object);
         if (early)
             earlyForget(t, &t->earlyQueued);
-        if (t->name || t->alt)
+        if (t->name || t->versions[1] || t->versions[2] || t->versions[3])
         {
             LockGuard guard(garbageLock);
             if (t->name)
                 garbageTextures.push_back(t->name);
-            if (t->alt)
-                garbageTextures.push_back(t->alt);
+            for (uint32_t v = 1; v < Texture::VersionCount; ++v)
+                if (t->versions[v])
+                    garbageTextures.push_back(t->versions[v]);
         }
         delete t;
     }
     else if (p.kind == 1)
     {
         Depth* d = static_cast<Depth*>(p.object);
-        if (d->name)
+        if (d->name || d->auxName)
         {
             LockGuard guard(garbageLock);
-            garbageRenderbuffers.push_back(d->name);
+            if (d->name)
+                garbageRenderbuffers.push_back(d->name);
+            if (d->auxName)
+                garbageRenderbuffers.push_back(d->auxName);
         }
         delete d;
     }
@@ -6485,9 +8017,22 @@ void Device::submitFrame(render::Frame* frame, uint32_t vblanks)
     impl.jobs[(impl.jobFirst + impl.jobCount) % Slots] = frame;
     ++impl.jobCount;
     if (impl.pipeline)
+    {
+        if (impl.pipePreResolve)
+        {
+            s.preResolved.store(false, std::memory_order_relaxed);
+            {
+                LockGuard prGuard(impl.pipeResolveMutex);
+                impl.pipeResolveQueue.push_back(frame);
+                impl.pipeResolveWake.signal();
+            }
+        }
         impl.auxWake.signal();
+    }
     else
+    {
         impl.wake.signal();
+    }
     if (impl.split)
     {
         // The planner resolves it now, while the render thread may still replay the frame before.

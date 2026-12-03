@@ -44,6 +44,8 @@ public:
     void setGamma(float gamma);
     // The frame rate meter in the top left corner (Select + L1, setting show_fps): shown or hidden. Any thread.
     void toggleFps();
+    // Target frame rate cap (30, 60, 90 or 120 fps). Any thread.
+    void setTargetFps(uint32_t fps);
     // Display rectangle a width x height window is shown in: the whole display for 960x544 or with the setting
     // fit_4_3=stretch (default), else the largest centred rectangle of the window's aspect (fit_4_3=pillarbox: 4:3
     // windows are pillarboxed).

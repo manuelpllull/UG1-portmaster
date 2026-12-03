@@ -11,6 +11,7 @@
 // show it again); the screen writes it to RES [0x700E70] when it is left. [screen + 0xC] is the package name.
 
 #include "display.h"
+#include "bench.h"
 
 #include <lib/guest.h>
 #include <lib/memmap.h>
@@ -75,9 +76,20 @@ const int LanguageCount = 7;
 const char* const EnhancedTexts[LanguageCount] = {
     "Enhanced", "Am\xe9lior\xe9", "Verbessert", "Migliorato", "Mejorado", "Verbeterd", "F\xf6rb\xe4ttrad",
 };
+#ifdef __vita__
 const char* const AntiAliasingTexts[LanguageCount] = {
     "Anti-Aliasing (GPU)", "Anticr\xe9nelage (GPU)", "Kantengl\xe4ttung (GPU)", "Antialiasing (GPU)",
     "Antialiasing (GPU)", "Anti-aliasing (GPU)", "Kantutj\xe4mning (GPU)",
+};
+#endif
+
+// Frame Rate cap: stored in the SOUNDENABLE slot (0x00700EB8, read by no game code; saved in the profile with the other
+// display settings). Any value not in {30, 60, 90, 120} falls back to cfg frame_rate.
+const reg32 FrameRateSlot = 0x00700EB8;
+const reg32 FrameRateValues[4] = { 30, 60, 90, 120 };
+const char* const FrameRateValueTexts[4] = { "30 FPS", "60 FPS", "90 FPS", "120 FPS" };
+const char* const FrameRateTexts[LanguageCount] = {
+    "Frame Rate", "Images/s", "Bildrate", "Frequenza", "Frecuencia", "Framerate", "Bildfrekvens",
 };
 
 // Draw Distance: kept in the FOG setting's slot (read by no game code; its limit raised to the levels), shown and
@@ -337,6 +349,7 @@ bool antiAliasingRow()
     return on;
 }
 
+#ifdef __vita__
 // The Anti-Aliasing row: the Resolution title reads Anti-Aliasing, Res_01 the setting's Off, 2x or 4x.
 void showAntiAliasing(win32::WinApplication* app, x86::CPU& cpu, reg32 screen)
 {
@@ -355,7 +368,54 @@ void showAntiAliasing(win32::WinApplication* app, x86::CPU& cpu, reg32 screen)
     if (setText(app, cpu, screen, "ResolutionOption_text", languageText(AntiAliasingTexts)))
         setText(app, cpu, screen, "Res_01", value);
 }
+#endif
 
+uint32_t normalizeFrameRate(int fps)
+{
+    return fps <= 45 ? 30u : fps <= 75 ? 60u : fps <= 105 ? 90u : 120u;
+}
+
+bool isValidFrameRate(reg32 value)
+{
+    return value == 30 || value == 60 || value == 90 || value == 120;
+}
+
+uint32_t cfgFrameRate()
+{
+    static const uint32_t s_cfg = normalizeFrameRate(pf::Config::getInt("frame_rate", 30));
+    return s_cfg;
+}
+
+uint32_t effectiveFrameRate()
+{
+    if (nfsu::bench::enabled())
+        return cfgFrameRate();
+    const reg32 slot = rc::ld32(FrameRateSlot);
+    return isValidFrameRate(slot) ? uint32_t(slot) : cfgFrameRate();
+}
+
+int frameRateIndex(uint32_t fps)
+{
+    for (int i = 0; i < 4; ++i)
+    {
+        if (FrameRateValues[i] == fps)
+            return i;
+    }
+    return 0;
+}
+
+void showFrameRate(win32::WinApplication* app, x86::CPU& cpu, reg32 screen)
+{
+    const int idx = frameRateIndex(effectiveFrameRate());
+    if (setText(app, cpu, screen, "ResolutionOption_text", languageText(FrameRateTexts)))
+        setText(app, cpu, screen, "Res_01", guestText(FrameRateValueTexts[idx]));
+}
+
+}
+
+uint32_t currentFrameRate()
+{
+    return effectiveFrameRate();
 }
 
 double drawDistanceScale()
@@ -401,6 +461,14 @@ void frame(win32::WinApplication* app, x86::CPU& cpu)
     static const reg32 cfgSamples = msaaOverride();
     win32::d3d9::bridge::setMotionBlurEnhanced(rc::ld32(MotionBlur) == Enhanced);
     win32::d3d9::bridge::setMsaaSamples(cfgSamples ? cfgSamples : samplesOf(rc::ld32(AntiAliasing)));
+    const uint32_t fps = effectiveFrameRate();
+    static uint32_t s_appliedFps = 0;
+    if (fps != s_appliedFps)
+    {
+        s_appliedFps = fps;
+        win32::d3d9::bridge::setFrameRate(fps);
+        nfsu::setEnvmapScheduleForFps(fps);
+    }
 }
 
 }
@@ -483,6 +551,7 @@ void sub_410a00(win32::WinApplication* app, x86::CPU& cpu)
     }
     rc::st32(display::MotionBlur, 0);
     rc::st32(display::AntiAliasing, 0);
+    rc::st32(display::FrameRateSlot, 0);
 }
 
 
@@ -515,12 +584,15 @@ void sub_4151c0(win32::WinApplication* app, x86::CPU& cpu)
     rc::st32(screen + display::ResolutionIndex, index);
     if (cpu.terminate)
         return;
+#ifdef __vita__
     display::showAntiAliasing(app, cpu, screen);
+#else
+    display::showFrameRate(app, cpu, screen);
+#endif
 }
 
-// Value change of the Resolution row (message in eax, screen in ecx; ebx and esi kept). As the Anti-Aliasing row the
-// right arrow steps Off, 2x, 4x in the setting, the left arrow backwards, RES and the row's index stay; then the row
-// is shown.
+// Value change of the Resolution row (message in eax, screen in ecx; ebx and esi kept). On Vita this steps
+// Anti-Aliasing (Off, 2x, 4x); on GLES builds this steps Frame Rate (30, 60, 90, 120 FPS).
 void sub_415120(win32::WinApplication* app, x86::CPU& cpu)
 {
     if (!display::antiAliasingRow())
@@ -531,10 +603,16 @@ void sub_415120(win32::WinApplication* app, x86::CPU& cpu)
     const reg32 message = cpu.eax, screen = cpu.ecx, ebx = cpu.ebx;
     if (message == display::LeftMessage || message == display::RightMessage)
     {
+#ifdef __vita__
         static const reg32 Values[] = { 0, 2, 4 };
         const reg32 samples = display::samplesOf(rc::ld32(display::AntiAliasing));
         const reg32 index = samples == 4 ? 2 : samples == 2 ? 1 : 0;
         rc::st32(display::AntiAliasing, Values[message == display::LeftMessage ? (index + 2) % 3 : (index + 1) % 3]);
+#else
+        const int idx = display::frameRateIndex(display::effectiveFrameRate());
+        const int next = message == display::LeftMessage ? (idx + 3) % 4 : (idx + 1) % 4;
+        rc::st32(display::FrameRateSlot, display::FrameRateValues[next]);
+#endif
     }
     cpu.ebx = screen;
     cpu.esp -= 4;

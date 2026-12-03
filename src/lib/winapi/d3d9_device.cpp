@@ -49,6 +49,13 @@ std::atomic<bool> s_dumping{false};
 bool s_motionBlurEnhanced = false;
 // bridge::setMsaaSamples: taken by each frame when it is opened (Device::applyMsaa).
 std::atomic<uint32_t> s_msaaSamples{1};
+// bridge::setFrameRate: normalized target frame rate cap (30, 60, 90 or 120 fps).
+std::atomic<uint32_t> s_frameRate{30};
+
+uint32_t normalizeFrameRate(int fps)
+{
+    return fps <= 45 ? 30u : fps <= 75 ? 60u : fps <= 105 ? 90u : 120u;
+}
 
 bool dumpThisFrame(uint32_t index)
 {
@@ -142,8 +149,11 @@ Device::Device(WinApplication* app, Direct3D* d3d, const D3DPRESENT_PARAMETERS& 
 {
     d3d->addRef();
     memset(&m_state, 0, sizeof(m_state));
-    // frame_rate=30 (default) shows each frame for two vblanks, 60 for one.
-    m_vblanks = pf::Config::getInt("frame_rate", 30) >= 60 ? 1 : 2;
+    // frame_rate=30 (default) shows each frame for two vblanks, 60/90/120 for one.
+    const uint32_t fps = normalizeFrameRate(pf::Config::getInt("frame_rate", 30));
+    s_frameRate.store(fps, std::memory_order_relaxed);
+    m_vblanks = fps <= 30 ? 2u : 1u;
+    gpu().setTargetFps(fps);
     resetBackBuffer(params);
     defaults();
 }
@@ -330,6 +340,13 @@ void setMsaaSamples(uint32_t samples)
     s_msaaSamples = samples == 4 ? 4 : samples == 2 ? 2 : 1;
 }
 
+void setFrameRate(uint32_t fps)
+{
+    const uint32_t norm = normalizeFrameRate(int(fps));
+    s_frameRate.store(norm, std::memory_order_relaxed);
+    gpu().setTargetFps(norm);
+}
+
 }
 
 void Device::applyMsaa()
@@ -386,6 +403,7 @@ void Device::submit()
     m_frame->resolve = &resolveFrame;
     m_frame->commands = m_stream->data;
     m_frame->commandCount = m_stream->size;
+    m_vblanks = s_frameRate.load(std::memory_order_relaxed) <= 30u ? 2u : 1u;
     gpu().submitFrame(m_frame, m_vblanks);
     m_frame = nullptr;
     m_stream = nullptr;

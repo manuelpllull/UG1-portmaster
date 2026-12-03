@@ -13,9 +13,22 @@
 // (native sub_415120, sub_4151c0); RES is left as it is. The default settings have it off. The cfg key msaa, when
 // the file has it, is used in place of the setting.
 
-#include <lib/winapp.h>
+// Frame Rate cap (PortMaster GLES: slot of SOUNDENABLE [0x700EB8], read by no game code; saved in the profile with
+// the other display settings): 30, 60, 90 or 120 fps. On non-Vita builds with widescreen=on the Resolution row of
+// Display Settings (PC_graphics.fng) is the Frame Rate row and cycles 30 FPS / 60 FPS / 90 FPS / 120 FPS (the GLES
+// backend does not support MSAA). Values outside {30, 60, 90, 120} (including a prior profile's 1) fall back to
+// cfg frame_rate (default 30).
 
-namespace nfsu { namespace display
+#include <lib/winapp.h>
+#include <cstdint>
+
+namespace nfsu
+{
+
+// Updates the car reflection cube-face schedule (0x40AD60 copy) for the active target frame rate.
+void setEnvmapScheduleForFps(uint32_t fps);
+
+namespace display
 {
 
 // Game thread, before each frame is rendered: the renderer draws the frame's motion blur enhanced when the setting
@@ -34,6 +47,9 @@ double drawDistanceScale();
 
 // Start-up, before the settings are read: the Draw Distance row's limit (6 levels).
 void init();
+
+// Active target frame rate (30, 60, 90 or 120).
+uint32_t currentFrameRate();
 
 }}
 

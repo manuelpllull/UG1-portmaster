@@ -40,6 +40,8 @@ bool dumpingFrame();
 void setMotionBlurEnhanced(bool on);
 // Game thread: the frames opened from now on multisample with 1 (off), 2 or 4 samples (Device::applyMsaa).
 void setMsaaSamples(uint32_t samples);
+// Game thread: sets the target frame rate cap (30, 60, 90 or 120 fps).
+void setFrameRate(uint32_t fps);
 
 // ---- IDirect3DDevice9 ----
 

@@ -344,30 +344,42 @@ static void setPadBindings()
     }
 }
 
+namespace nfsu
+{
+
 // Env cube faces drawn per frame (0x40AD60, patched in generate.py PATCHES to read the copy written here): frame
 // counter [0x7364DC] modulo the divisor of the reflection level [0x700E74] picks one of that level's six rows of six
 // face flags. The game's levels: 1 one face a frame, 2 faces 0 and 4 every frame and one of the others, 3 all six.
 // car_reflection_interval=n (2..6) spreads level 3 over n frames, face f drawn when the counter modulo n is f modulo
-// n. Without the key: 1 (the game's) at frame_rate=30, 2 at frame_rate=60, so each face is drawn 30 times a second at
-// either rate.
-static void setEnvmapSchedule()
+// n. Without the key: 1 at 30 fps, 2 at 60 fps, 3 at 90 fps, 4 at 120 fps, so each face stays around 30 Hz.
+void setEnvmapScheduleForFps(uint32_t fps)
 {
     const x86::reg32 GameDivisors = 0x00702AAC, GameRows = 0x00702AC0, Divisors = 0x006D3800, Rows = 0x006D3810;
     for (x86::reg32 i = 0; i < 4; ++i)
         guestDword(Divisors + 4 * i) = guestDword(GameDivisors + 4 * i);
     for (x86::reg32 i = 0; i < 18 * 6; ++i)
         guestDword(Rows + 4 * i) = guestDword(GameRows + 4 * i);
-    int interval = pf::Config::getInt("frame_rate", 30) >= 60 ? 2 : 1;
+    int interval = std::min(6, std::max(1, int((fps + 15u) / 30u)));
     pf::Config::tryGetInt("car_reflection_interval", &interval);
     const int rate = std::min(std::max(interval, 1), 6);
-    if (rate == 1)
-        return;
-    guestDword(Divisors + 4 * 3) = x86::reg32(rate);
-    for (x86::reg32 row = 0; row < 6; ++row)
-        for (x86::reg32 face = 0; face < 6; ++face)
-            guestDword(Rows + 4 * ((12 + row) * 6 + face)) = row < x86::reg32(rate) && face % rate == row ? 1 : 0;
-    pf::logInfo("envmap: the highest reflection level draws the six cube faces over %d frames (car_reflection_interval)",
-                rate);
+    static int s_lastRate = -1;
+    if (rate != 1)
+    {
+        guestDword(Divisors + 4 * 3) = x86::reg32(rate);
+        for (x86::reg32 row = 0; row < 6; ++row)
+            for (x86::reg32 face = 0; face < 6; ++face)
+                guestDword(Rows + 4 * ((12 + row) * 6 + face)) = row < x86::reg32(rate) && face % rate == row ? 1 : 0;
+        if (rate != s_lastRate)
+            pf::logInfo("envmap: the highest reflection level draws the six cube faces over %d frames (car_reflection_interval)",
+                        rate);
+    }
+    else if (s_lastRate > 1)
+    {
+        pf::logInfo("envmap: the highest reflection level draws all six cube faces every frame");
+    }
+    s_lastRate = rate;
+}
+
 }
 
 // Text fields. Every edit of the game's line editor sets its active flag [0x007363A8],
@@ -561,11 +573,12 @@ static void logProfile(const char* profile)
                                              "Korean", "Chinese" };
     const x86::reg32 language = guestDword(0x0070430C);
     const x86::reg32 motionBlur = guestDword(0x00700E98), antiAliasing = guestDword(0x00700E6C);
-    pf::logInfo("profile %s: language %s, details %u, motion blur %s, light trails %s, anti-aliasing %s", profile,
-                language < sizeof(Languages) / sizeof(Languages[0]) ? Languages[language] : "other",
+    pf::logInfo("profile %s: language %s, details %u, motion blur %s, light trails %s, anti-aliasing %s, frame rate %u fps",
+                profile, language < sizeof(Languages) / sizeof(Languages[0]) ? Languages[language] : "other",
                 unsigned(guestDword(0x00736334)), motionBlur == 0 ? "off" : motionBlur == 2 ? "enhanced" : "on",
                 guestDword(0x00700E9C) ? "on" : "off",
-                antiAliasing == 4 ? "4x" : antiAliasing == 2 ? "2x" : "off");
+                antiAliasing == 4 ? "4x" : antiAliasing == 2 ? "2x" : "off",
+                unsigned(nfsu::display::currentFrameRate()));
 }
 
 static bool saveSettings(win32::WinApplication* app, x86::CPU& cpu, x86::reg32 slot)
@@ -914,8 +927,8 @@ int main(int, char**)
         region = nfsu::region::Converted();
         setPadBindings();
         win32::MemMap::addReport(reportPools);
-        setEnvmapSchedule();
         nfsu::display::init();
+        nfsu::setEnvmapScheduleForFps(nfsu::display::currentFrameRate());
         nfsu::prompts::configure();
         nfsu::bench::configure(app);
         nfsu::phases::configure();

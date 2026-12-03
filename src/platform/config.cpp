@@ -29,10 +29,10 @@ const char* const Known[] =
     "benchmark", "benchmark_exit", "benchmark_seconds", "benchmark_laps", "benchmark_opponents", "benchmark_track",
     "benchmark_timing_log", "benchmark_mode", "benchmark_car", "benchmark_driver", "benchmark_tuned",
     "benchmark_crashes", "benchmark_light_trails", "benchmark_motion_blur",
-    "benchmark_player_physics",
+    "benchmark_player_physics", "bench_dump_frames",
     // Renderer.
     "alpha_draw_order", "skip_unused_alpha_test", "matrices_on_render_thread", "texture_cache_mb", "texture_async",
-    "gxm_precomputed", "gxm_lists", "gxm_core2", "gxm_program_list", "cull_swap", "gles_vbo", "gles_ubo", "gles_pipeline", "world_batch_test", "gles_split", "gles_static", "gles_early", "gles_early_min_free_mb", "gles_spread_deletes", "gles_present_queue", "graphics_preset", "draw_distance", "world_batch", "world_batch_mb", "gles_draw_analysis", "debug_frame_dump", "gpu_scene_log",
+    "gxm_precomputed", "gxm_lists", "gxm_core2", "gxm_program_list", "cull_swap", "gles_vbo", "gles_ubo", "gles_pipeline", "gles_pipe_skip_copy", "gles_pipe_preresolve", "gles_pipe_balance", "gles_pipe_defer_wait", "gles_fast_draw", "world_batch_test", "gles_split", "gles_static", "gles_early", "gles_early_min_free_mb", "gles_spread_deletes", "gles_present_queue", "gles_present_images", "gles_presenter_unpinned", "gles_present_pace", "gles_pace_us", "gles_pace_adaptive", "gles_swap_interval", "gles_batch_2d", "gles_sort_opaque", "gles_fast_bind", "gles_merge_static", "audio_helper_core", "unpin_light_threads", "linux_thread_nice", "gles_flush_fbo", "gles_direct_pace", "d3d9_skip_null_handle", "graphics_preset", "draw_distance", "world_batch", "world_batch_mb", "gles_draw_analysis", "debug_frame_dump", "gpu_scene_log", "gpu_probe",
     "particle_precision", "msaa", "shader_precision",
     // Native versions of guest code and their shadow compares.
     "bank_native", "shadow_bank", "coll_native", "shadow_coll", "cull_native", "cull_parallel", "shadow_cull",
