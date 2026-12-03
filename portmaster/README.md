@@ -19,7 +19,7 @@ The face buttons are read by position: bottom, right, left and top, whatever let
 
 | Button | Driving | Menus |
 | --- | --- | --- |
-| Left stick, D-pad Left / Right | steer | move |
+| Left stick, D-pad Left / Right | steer | move (both active by default) |
 | Bottom button | accelerate | select |
 | Left button | brake and reverse | |
 | Right button | nitrous | back |
@@ -30,7 +30,7 @@ The face buttons are read by position: bottom, right, left and top, whatever let
 | Select | reset the car to the track | |
 | Start | pause | start, skip a movie |
 | Select + Start, held a second | quit | quit |
-| Select + R1 | swap D-pad and left stick | |
+| Select + R1 | swap D-pad and left stick (when `dpad_and_stick=off`) | |
 | Select + L1 | show or hide the frame rate meter | |
 
 Naming a profile opens an on-screen keyboard: D-pad or left stick to move, bottom button to type, right button to delete, top button for upper or lower case, left button for a space, Start to confirm, Select to cancel.
@@ -43,7 +43,7 @@ The menus and help texts show the handheld's buttons in place of the PC's keys: 
 
 The PC game's graphics options are in **Options, Display, Configure Graphics Card**:
 
-- Anti-Aliasing (Off, 2x, 4x).
+- Frame Rate (`30 FPS`, `60 FPS`, `90 FPS`, `120 FPS`, saved per profile).
 - Details (low, medium, high).
 - Customize Display Settings, with one row per effect.
 - Default Settings.
@@ -60,6 +60,8 @@ Each row of Customize Display Settings says what it costs most on a handheld:
 
 `ports/nfsug1/nfsu.cfg`, one `name=value` per line; a `#` in front turns a line off. A reinstall replaces the file, so keep a copy of your edits.
 
+- `frame_rate=30|60|90|120` (default `30`): target frame rate cap (also toggleable live in **Options, Display, Configure Graphics Card**).
+- `dpad_and_stick=on|off` (default `on`): allows both the D-pad and left stick to steer and navigate menus simultaneously.
 - `skip_intro=on` (shipped on): skips the PSA and the intro film. The EA logo still plays while the game loads.
 - `render_scale=75` or `50`: draws the game smaller and scales it up, which costs the GPU less.
 - `fit_4_3=stretch`: fills the screen instead of keeping the picture's shape with black bars.
@@ -76,7 +78,7 @@ Each row of Customize Display Settings says what it costs most on a handheld:
 - Settings against frame-time spikes:
   - `gles_early=off` (shipped on): turns off sending each texture (and, with `gles_static=on`, each static vertex buffer) to the GPU while the game loads, instead of in the frame that first draws it. On the R36S this took the worst frame in a race from about 180 ms to about 58 ms. It pauses while the system has less than 160 MB available (`gles_early_min_free_mb`).
   - `gles_spread_deletes=off` (shipped on): turns off releasing the graphics memory the game frees a little at a time between frames.
-  - `gles_present_queue=on` (test, off by default): one more frame of buffering, so a single slow frame is shown on time, for one frame (33 ms at 30 fps) more input delay. It does not start on the R36S yet.
+  - `gles_present_queue=off` (shipped on with `gles_present_images=2`): disables the low-latency async presenter thread.
 
 ## Compile
 
