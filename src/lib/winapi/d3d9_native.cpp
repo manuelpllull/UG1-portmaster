@@ -3,6 +3,7 @@
 
 #include <winapi/d3d9_native.h>
 #include <winapi/d3d9_internal.h>
+#include <platform/config.h>
 #include <platform/log.h>
 #include <platform/perf.h>
 #include <platform/sync.h>
@@ -1310,6 +1311,7 @@ void configureDeferral(DeferMode mode, bool frame, int core, int priority)
     d.frameScope = frame;
     d.core = core;
     d.priority = priority;
+    g_skipNullHandle = pf::Config::getBool("d3d9_skip_null_handle", true);
     if (mode != DeferOff)
         d.ring = new uint32_t[QueueWords];
 }
@@ -1473,6 +1475,7 @@ void deleteLater(Object* object)
 }
 
 uint32_t g_boundOnly = 0;
+bool g_skipNullHandle = true;
 
 void countBoundOnly(Object* object, bool bound)
 {
@@ -2423,6 +2426,8 @@ HRESULT effectSetIntDirect(WinApplication* app, x86::CPU& cpu, reg32 guest, reg3
 
 HRESULT effectSetFloat(WinApplication* app, x86::CPU& cpu, reg32 guest, reg32 handle, float value)
 {
+    if (__builtin_expect(!handle && g_skipNullHandle && !active(), 0))
+        return D3DERR_INVALIDCALL;
     if (deferringEffect(cpu, handle))
     {
         uint32_t* w = put(MethodEffectSetFloat, 3);
@@ -2459,6 +2464,8 @@ HRESULT effectSetFloatDirect(WinApplication* app, x86::CPU& cpu, reg32 guest, re
 
 HRESULT effectSetVector(WinApplication* app, x86::CPU& cpu, reg32 guest, reg32 handle, const float* vector)
 {
+    if (__builtin_expect((!handle || !vector) && g_skipNullHandle && !active(), 0))
+        return D3DERR_INVALIDCALL;
     if (deferringEffect(cpu, handle))
     {
         uint32_t* w = put(MethodEffectSetVector, vector ? 7 : 3);

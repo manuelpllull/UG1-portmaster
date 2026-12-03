@@ -2,6 +2,7 @@
 // Mutex hands a contended lock to the first waiter (FIFO), waits with timeouts use the monotonic clock.
 
 #include <platform/sync.h>
+#include <platform/config.h>
 #include <platform/log.h>
 #include <cerrno>
 #include <cstring>
@@ -317,10 +318,40 @@ void Semaphore::post(int count)
 namespace
 {
 
-// Vita priorities (64 most urgent, 96 normal, 191 least) as nice values: 8 Vita steps per nice step, so
-// PriorityHigh is nice -4 and PriorityLow about +4.
+int minAllowedNice()
+{
+    static const int s_min = [] {
+        struct rlimit rl = {};
+        if (getrlimit(RLIMIT_NICE, &rl) != 0)
+            return 0;
+        return rl.rlim_cur >= 20 ? 20 - int(rl.rlim_cur) : 0;
+    }();
+    return s_min;
+}
+
+// Vita priorities (64 most urgent, 96 normal, 191 least) as nice values: when RLIMIT_NICE permits negative values,
+// 8 Vita steps per nice step (PriorityHigh is nice -4); when RLIMIT_NICE=0 (e.g. under EmulationStation), map into
+// [0..19] so time-critical threads stay at nice 0 while heavier compute threads yield CFS weight cleanly.
 int niceOf(int priority)
 {
+    static std::atomic<bool> s_unprivLogged{false};
+    if (Config::getBool("linux_thread_nice", true) && minAllowedNice() >= 0)
+    {
+        if (!s_unprivLogged.exchange(true))
+            logInfo("threads: RLIMIT_NICE=0; using unprivileged nice hierarchy [0..19]");
+        if (priority <= 16)
+            return 0;
+        if (priority <= 56)
+            return 0;
+        if (priority <= 72)
+            return 2;
+        if (priority <= 76)
+            return 3;
+        if (priority <= 88)
+            return 5;
+        const int n = 7 + (priority - 96) / 16;
+        return n < 7 ? 7 : n > 19 ? 19 : n;
+    }
     int nice = (priority - Thread::PriorityNormal) / 8;
     return nice < -20 ? -20 : nice > 19 ? 19 : nice;
 }
@@ -328,6 +359,10 @@ int niceOf(int priority)
 bool applyPriority(int tid, int priority)
 {
     static std::atomic<bool> s_refusedLogged{false};
+    // Under RLIMIT_NICE=0 (e.g. EmulationStation), keep the main thread at nice 0 so child threads
+    // inherit nice 0 and time-critical threads (presenter, timer) stay at nice 0 without EACCES.
+    if (Config::getBool("linux_thread_nice", true) && minAllowedNice() >= 0 && tid == getpid())
+        return true;
     int nice = niceOf(priority);
     if (setpriority(PRIO_PROCESS, id_t(tid), nice) == 0)
         return true;

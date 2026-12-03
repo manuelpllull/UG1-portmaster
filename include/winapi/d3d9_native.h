@@ -85,6 +85,7 @@ extern CallGroup* g_openGroup;
 
 // Objects that only bindings hold (countBoundOnly). Game thread.
 extern uint32_t g_boundOnly;
+extern bool g_skipNullHandle;
 // With g_boundOnly != 0: false when a call that sets the binding slot slot (null: none) to the object next has to run
 // at once: the slot holds an object only bindings hold, or next is one. Game thread.
 bool bindingQueuesSlow(const void* slot, reg32 next);
@@ -118,6 +119,8 @@ public:
     }
     HRESULT setFloat(reg32 effect, reg32 handle, float value)
     {
+        if (__builtin_expect(!handle && g_skipNullHandle, 0))
+            return HRESULT(0x8876086c);
         if (uint32_t* e = effectEntry(KindFloat, effect, handle, 1))
         {
             memcpy(e, &value, 4);
@@ -127,6 +130,8 @@ public:
     }
     HRESULT setVector(reg32 effect, reg32 handle, const float* vector)
     {
+        if (__builtin_expect((!handle || !vector) && g_skipNullHandle, 0))
+            return HRESULT(0x8876086c);
         if (uint32_t* e = vector ? effectEntry(KindVector, effect, handle, 4) : nullptr)
         {
             memcpy(e, vector, 16);

@@ -51,6 +51,8 @@ void init()
     s_core3 = allowed && online >= 4;
     s_core3Full = s_core3 && Config::getChoice("core3_tasks", Tasks, 2, 0) == 0;
     Thread::setCurrentCpuMask(mask(Main));
+    if (Config::getBool("linux_thread_nice", true))
+        Thread::setCurrentPriority(Thread::PriorityHigh);
     if (online < 4)
         logInfo("cores: %ld online, no thread affinity", online);
     else

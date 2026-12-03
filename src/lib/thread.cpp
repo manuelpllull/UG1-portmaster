@@ -2,6 +2,7 @@
 #include <lib/event.h>
 #include <lib/scheduler.h>
 #include <lib/window.h>
+#include <platform/config.h>
 #include <platform/log.h>
 #include <platform/sync.h>
 #include <platform/time.h>
@@ -170,8 +171,12 @@ Thread::Thread(WinApplication *app, x86::reg32 method, x86::reg32 parameter, x86
     const pf::cores::Role role = scheduler::threadRole(entry);
     const char* const name = scheduler::threadName(entry);
     m_shared->m_semaphore = new pf::Semaphore("thread_start",suspended ? 0 : 1);
+    const int cpuMask = (pf::Config::getBool("unpin_light_threads", true)
+                         && role != pf::cores::Game && role != pf::cores::Main)
+                      ? (pf::Thread::Cpu0 | pf::Thread::Cpu1 | pf::Thread::Cpu2 | pf::Thread::Cpu3)
+                      : pf::cores::mask(role);
     m_shared->m_thread = new pf::Thread("guest",&run, m_shared, pf::Thread::PriorityNormal, s_hostStackSize,
-                                        pf::cores::mask(role));
+                                        cpuMask);
     {
         pf::LwLockGuard guard(s_tableMutex);
         s_guestControls.emplace_back(new ThreadControl(m_shared->m_threadId));

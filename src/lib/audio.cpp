@@ -1,4 +1,5 @@
 #include <lib/audio.h>
+#include <platform/config.h>
 #include <platform/cores.h>
 #include <platform/log.h>
 #include <platform/perf.h>
@@ -158,8 +159,11 @@ AudioDevice::AudioDevice()
     if (!configurePort(portRate(s_defaultRate)))
         return;
     m_running = true;
-    m_thread = new pf::Thread("audio",&threadEntry, this, pf::Thread::PriorityHigh, 64 * 1024,
-                              pf::cores::mask(pf::cores::Audio));
+    const pf::cores::Role audioRole = pf::Config::getBool("audio_helper_core", true) ? pf::cores::Helper : pf::cores::Audio;
+    const int audioMask = pf::Config::getBool("unpin_light_threads", true)
+                        ? (pf::Thread::Cpu0 | pf::Thread::Cpu1 | pf::Thread::Cpu2 | pf::Thread::Cpu3)
+                        : pf::cores::mask(audioRole);
+    m_thread = new pf::Thread("audio",&threadEntry, this, pf::Thread::PriorityHigh, 64 * 1024, audioMask);
     m_thread->start();
 }
 

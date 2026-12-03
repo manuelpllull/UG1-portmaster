@@ -1,4 +1,5 @@
 #include <lib/scheduler.h>
+#include <platform/config.h>
 
 // The guest threads of Speed.exe. Each sets its own Windows priority after it
 // is created; the scheduler maps that onto the execution lock: TIME_CRITICAL (the audio mixer) and HIGHEST (EA
@@ -15,7 +16,8 @@ void configureGameThreads()
     // thread library starts its threads through a trampoline (entry and argument at +4/+8 of its block).
     setStartThunk(0x006749CA, 0x4C, 0x50);
     setStartThunk(0x0063E4D0, 0x04, 0x08);
-    setThreadRole(0x00654A90, pf::cores::Audio,  "audio mixer");
+    const pf::cores::Role audioRole = pf::Config::getBool("audio_helper_core", true) ? pf::cores::Helper : pf::cores::Audio;
+    setThreadRole(0x00654A90, audioRole,  "audio mixer");
     setThreadRole(0x0063EA00, pf::cores::Helper, "EA timer");
     setThreadRole(0x006392F0, pf::cores::Io,     "EA file device");
     setThreadRole(0x00663330, pf::cores::Helper, "DNS lookup");

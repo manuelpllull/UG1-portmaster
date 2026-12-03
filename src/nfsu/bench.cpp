@@ -25,6 +25,7 @@
 #include <platform/perf.h>
 #include <algorithm>
 #include <atomic>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <string>
@@ -151,6 +152,7 @@ int s_laps = 2;
 int s_opponents = 3;
 int s_seconds = 0;
 bool s_exit = false;
+bool s_dumpFrames = false;
 bool s_tuned = false;
 bool s_crashes = false;
 bool s_fullPhysics = true;
@@ -449,33 +451,67 @@ void framePresented(uint32_t presentUs)
 
     const uint32_t frames = s_frameCount;
     uint64_t total = 0;
-    uint32_t max = 0, over33 = 0, over42 = 0, over50 = 0;
+    uint32_t max = 0, over33 = 0, over37 = 0, over40 = 0, over42 = 0, over50 = 0;
     for (uint32_t i = 0; i < frames; ++i)
     {
         const uint32_t t = s_frames[i];
         total += t;
         max = std::max(max, t);
         over33 += t > 33400;
+        over37 += t > 37037;
+        over40 += t > 40000;
         over42 += t > 41700;
         over50 += t > 50000;
     }
-    uint32_t p99 = 0;
+    uint32_t p50 = 0, p90 = 0, p99 = 0;
     if (frames)
     {
         std::vector<uint32_t> sorted(s_frames.begin(), s_frames.begin() + frames);
-        const size_t rank = std::min<size_t>(frames - 1, (size_t(frames) * 99 + 99) / 100 - 1);
-        std::nth_element(sorted.begin(), sorted.begin() + rank, sorted.end());
-        p99 = sorted[rank];
+        std::sort(sorted.begin(), sorted.end());
+        const auto pct = [&](size_t p) -> uint32_t {
+            const size_t rank = std::min<size_t>(frames - 1, (size_t(frames) * p + 99) / 100 - 1);
+            return sorted[rank];
+        };
+        p50 = pct(50);
+        p90 = pct(90);
+        p99 = pct(99);
     }
     const double seconds = double(total) / 1000000.0;
-    pf::logInfo("bench: summary (%s): %u frames in %.1f s, %.2f fps | frame avg %.2f ms p99 %.2f max %.2f"
-                " | over 33.4 ms %u (%.1f%%), over 41.7 ms (a missed vblank at 30 fps) %u (%.1f%%),"
-                " over 50 ms %u (%.1f%%)",
+    const auto toFps = [](uint32_t us) { return us ? 1000000.0 / double(us) : 0.0; };
+    pf::logInfo("bench: summary (%s): %u frames in %.1f s, %.2f fps | frame avg %.2f ms"
+                " p50 %.2f (%.1f fps) p90 %.2f (%.1f fps) p99 %.2f (%.1f fps) max %.2f"
+                " | over 33.4 ms %u (%.1f%%), over 37.0 ms %u (%.1f%%), over 40.0 ms %u (%.1f%%),"
+                " over 41.7 ms (a missed vblank at 30 fps) %u (%.1f%%), over 50 ms %u (%.1f%%)",
                 s_endReason, unsigned(frames), seconds, seconds > 0.0 ? double(frames) / seconds : 0.0,
-                frames ? double(total) / 1000.0 / frames : 0.0, double(p99) / 1000.0, double(max) / 1000.0,
+                frames ? double(total) / 1000.0 / frames : 0.0,
+                double(p50) / 1000.0, toFps(p50),
+                double(p90) / 1000.0, toFps(p90),
+                double(p99) / 1000.0, toFps(p99),
+                double(max) / 1000.0,
                 unsigned(over33), frames ? 100.0 * over33 / frames : 0.0,
+                unsigned(over37), frames ? 100.0 * over37 / frames : 0.0,
+                unsigned(over40), frames ? 100.0 * over40 / frames : 0.0,
                 unsigned(over42), frames ? 100.0 * over42 / frames : 0.0,
                 unsigned(over50), frames ? 100.0 * over50 / frames : 0.0);
+    if (s_dumpFrames && frames)
+    {
+        std::string dir = ".";
+        if (const char* cfg = getenv("NFSU_CONFIG"))
+        {
+            const char* slash = strrchr(cfg, '/');
+            if (slash && slash > cfg)
+                dir.assign(cfg, slash);
+        }
+        const std::string csvPath = dir + "/bench_frames.csv";
+        if (FILE* f = fopen(csvPath.c_str(), "w"))
+        {
+            fprintf(f, "frame,us\n");
+            for (uint32_t i = 0; i < frames; ++i)
+                fprintf(f, "%u,%u\n", unsigned(i), unsigned(s_frames[i]));
+            fclose(f);
+            pf::logInfo("bench: wrote %u frame times to %s", unsigned(frames), csvPath.c_str());
+        }
+    }
     if (s_frameCount == s_frames.size())
         pf::logInfo("bench: frame buffer full, later frames not counted");
     s_phase.store(Done, std::memory_order_release);
@@ -551,6 +587,7 @@ void configure(win32::WinApplication& app)
     s_car = pf::Config::getString("benchmark_car", "");
     s_seconds = std::max(pf::Config::getInt("benchmark_seconds", 0), 0);
     s_exit = pf::Config::getBool("benchmark_exit", false);
+    s_dumpFrames = pf::Config::getBool("bench_dump_frames", false);
     s_tuned = pf::Config::getBool("benchmark_tuned", false);
     s_crashes = pf::Config::getBool("benchmark_crashes", false);
     s_fullPhysics = pf::Config::getChoice("benchmark_player_physics", PhysicsNames, 2, 0) == 0;

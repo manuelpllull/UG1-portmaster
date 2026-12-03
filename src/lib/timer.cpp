@@ -1,5 +1,6 @@
 #include <lib/timer.h>
 #include <lib/scheduler.h>
+#include <platform/config.h>
 #include <platform/cores.h>
 #include <platform/log.h>
 #include <platform/perf.h>
@@ -60,8 +61,13 @@ public:
         ,   m_lastId(0)
         ,   m_firingId(0)
         ,   m_firingKilled(false)
-        ,   m_thread("timer",&threadEntry, this, scheduler::hostPriorityOf(TimeCriticalPriority), 1024 * 1024,
-                     pf::cores::mask(pf::cores::Audio))
+        ,   m_thread("timer",&threadEntry, this,
+                     pf::Config::getBool("linux_thread_nice", true)
+                         ? 48 : scheduler::hostPriorityOf(TimeCriticalPriority),
+                     1024 * 1024,
+                     pf::Config::getBool("unpin_light_threads", true)
+                         ? (pf::Thread::Cpu0 | pf::Thread::Cpu1 | pf::Thread::Cpu2 | pf::Thread::Cpu3)
+                         : pf::cores::mask(pf::cores::Audio))
     {
         m_thread.start();
     }
