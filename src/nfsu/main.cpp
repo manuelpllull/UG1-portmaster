@@ -738,7 +738,8 @@ static void skipIntro(x86::reg32* buttons)
         *buttons |= x86::reg32(1) << 9;     // Start (controls.cpp)
 }
 
-static void padPollHook(x86::reg32* buttons, int* pov, int* rightPov, float rightX, float rightY)
+static void padPollHook(x86::reg32* buttons, int* pov, int* rightPov, float rightX, float rightY,
+                        uint32_t stickDirs)
 {
     skipIntro(buttons);
     pollTextField();
@@ -749,6 +750,33 @@ static void padPollHook(x86::reg32* buttons, int* pov, int* rightPov, float righ
     // While the controls screen assigns an action the right stick is not reported, so it gets no race action.
     const x86::reg32 slot = findPadSlot();
     const bool assigning = slot && guestDword(slot + AssignedAction) != 0;
+
+    static const bool s_dpadAndStick = pf::Config::getBool("dpad_and_stick", true);
+    if (s_dpadAndStick && !assigning)
+    {
+        if (menu)
+        {
+            if (stickDirs & win32::controls::bit(win32::controls::DpadUp))    *buttons |= x86::reg32(1) << 12;
+            if (stickDirs & win32::controls::bit(win32::controls::DpadRight)) *buttons |= x86::reg32(1) << 13;
+            if (stickDirs & win32::controls::bit(win32::controls::DpadDown))  *buttons |= x86::reg32(1) << 14;
+            if (stickDirs & win32::controls::bit(win32::controls::DpadLeft))  *buttons |= x86::reg32(1) << 15;
+            const bool up = (*buttons & (x86::reg32(1) << 12)) != 0;
+            const bool right = (*buttons & (x86::reg32(1) << 13)) != 0;
+            const bool down = (*buttons & (x86::reg32(1) << 14)) != 0;
+            const bool left = (*buttons & (x86::reg32(1) << 15)) != 0;
+            const int dy = (down ? 1 : 0) - (up ? 1 : 0);
+            const int dx = (right ? 1 : 0) - (left ? 1 : 0);
+            static const int s_angles[3][3] = { { 31500, 0, 4500 }, { 27000, -1, 9000 }, { 22500, 18000, 13500 } };
+            *pov = s_angles[dy + 1][dx + 1];
+        }
+        else
+        {
+            // While driving, steering is carried cleanly on AxisX (both d-pad left/right and left stick X); keep d-pad
+            // up/down on buttons 12/14 for shifting without adding stick up/down or double digital steering.
+            *buttons &= ~((x86::reg32(1) << 13) | (x86::reg32(1) << 15));
+            *pov = -1;
+        }
+    }
 
     setOrbitSpeed(menu, rightX, rightY, rightPov);
     if (assigning)

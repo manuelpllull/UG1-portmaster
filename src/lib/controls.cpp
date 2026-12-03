@@ -393,6 +393,13 @@ PadSample readPad()
     sample.sticks[2] = axisValue(SDL_CONTROLLER_AXIS_RIGHTX);
     sample.sticks[3] = axisValue(SDL_CONTROLLER_AXIS_RIGHTY);
 
+    static const bool s_dpadAndStick = [] {
+        const bool on = pf::Config::getBool("dpad_and_stick", true);
+        if (on)
+            pf::logInfo("input: dpad_and_stick on (d-pad and left stick both steer and navigate menus)");
+        return on;
+    }();
+
     const bool select = (inputs & bit(Select)) != 0;
     // Select + Start held: quit.
     if (select && (inputs & bit(Start)))
@@ -407,9 +414,9 @@ PadSample readPad()
     {
         s_quitSince = 0;
     }
-    // Select + R1: swap; Select + L1: overlay. Once per press.
+    // Select + R1: swap (only when dpad_and_stick=off); Select + L1: overlay. Once per press.
     const bool comboR = select && (inputs & bit(R));
-    if (comboR && !s_comboR)
+    if (comboR && !s_comboR && !s_dpadAndStick)
     {
         s_swapped = !s_swapped;
         s_stickDirs = 0;
@@ -421,13 +428,25 @@ PadSample readPad()
         pf::gxm::Device::get().toggleFps();
     s_comboL = comboL;
 
-    if (s_swapped)
+    auto dir = [](uint32_t dirs, Input input, float v) {
+        const bool on = (dirs & bit(input)) ? v > SwapOff : v > SwapOn;
+        return on ? bit(input) : 0u;
+    };
+    if (s_dpadAndStick)
+    {
+        s_stickDirs = dir(s_stickDirs, DpadLeft, -lx) | dir(s_stickDirs, DpadRight, lx)
+                    | dir(s_stickDirs, DpadUp, -ly) | dir(s_stickDirs, DpadDown, ly);
+        sample.stickDirs = s_stickDirs;
+        const float dx = float((dpad & bit(DpadRight)) ? 1 : 0) - float((dpad & bit(DpadLeft)) ? 1 : 0);
+        if (dx != 0.0f)
+        {
+            lx = dx;
+            ly = 0.0f;
+        }
+    }
+    else if (s_swapped)
     {
         // The left stick drives the d-pad, with hysteresis, and the d-pad gives full stick deflection.
-        auto dir = [](uint32_t dirs, Input input, float v) {
-            const bool on = (dirs & bit(input)) ? v > SwapOff : v > SwapOn;
-            return on ? bit(input) : 0u;
-        };
         s_stickDirs = dir(s_stickDirs, DpadLeft, -lx) | dir(s_stickDirs, DpadRight, lx)
                     | dir(s_stickDirs, DpadUp, -ly) | dir(s_stickDirs, DpadDown, ly);
         const float dx = float((dpad & bit(DpadRight)) ? 1 : 0) - float((dpad & bit(DpadLeft)) ? 1 : 0);
@@ -512,6 +531,7 @@ State Mapper::update(const PadSample& pad, uint64_t nowUs)
     if (nowUs < m_selectPulseEndUs)
         state.buttons |= uint32_t(1) << s_selectTapButton;
 
+    state.stickDirs = pad.stickDirs;
     state.axes[AxisX] = pad.sticks[0];
     state.axes[AxisY] = pad.sticks[1];
     state.axes[AxisZ] = 0.0f;

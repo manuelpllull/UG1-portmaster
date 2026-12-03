@@ -82,6 +82,7 @@ extern const GUID        JoystickProduct;
 struct PadSample
 {
     uint32_t    inputs;             // bit per Input
+    uint32_t    stickDirs;          // bit per Dpad* direction held on the left stick (menu navigation)
     float       sticks[4];          // left x, left y, right x, right y: -1..1, y down
 };
 
@@ -91,6 +92,7 @@ PadSample readPad();
 struct State
 {
     uint32_t    buttons;            // DirectInput button bits
+    uint32_t    stickDirs;          // bit per Dpad* direction held on the left stick (menu navigation)
     float       axes[AxisCount];    // -1..1, absent axes 0; not shaped yet (shapeStick)
     uint32_t    keys;               // bit per Key held
     int         pov;                // hat 0 in hundredths of a degree, -1 centred

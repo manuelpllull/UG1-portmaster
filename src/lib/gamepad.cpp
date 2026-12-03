@@ -233,6 +233,7 @@ void pump()
     if (busy)
     {
         state.buttons = 0;
+        state.stickDirs = 0;
         state.keys = 0;
         state.pov = state.rightPov = -1;
         memset(state.axes, 0, sizeof(state.axes));
@@ -393,7 +394,7 @@ void Gamepad::getState(x86::reg32* buttons, x86::sreg32 (&axes)[controls::AxisCo
     *rightPov = state.rightPov;
     *buttons = state.buttons;
     if (s_pollHook)
-        s_pollHook(buttons, pov, rightPov, rightX, rightY);
+        s_pollHook(buttons, pov, rightPov, rightX, rightY, state.stickDirs);
     for (int axis = 0; axis < controls::AxisCount; ++axis)
     {
         const AxisProperties& properties = m_axisProperties[axis];

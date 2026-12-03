@@ -112,6 +112,7 @@ file, so keep a copy of your edits.
 | `skip_intro` | `on` (shipped), `off` | Skips the PSA and the intro film; the EA logo still plays while the game loads |
 | `graphics_preset` | `low`, `medium`, `high`, `max` | The Details level new profiles start with. Medium draws about 40% less than the game's default and suits the R36S |
 | `frame_rate` | `30` (default), `60`, `90`, `120` | The frame rate the game aims for (also toggleable in Display Settings) |
+| `dpad_and_stick` | `on` (default), `off` | Allow both the d-pad and left stick to steer and navigate menus simultaneously |
 | `render_scale` | `100` (default), `75`, `50` | Draws the game smaller and scales it up, which costs the GPU less |
 | `draw_distance` | `10` to `100` | The draw distance in percent, in place of the menu's setting |
 | `fit_4_3` | `pillarbox` (default), `stretch` | On a wide screen: keep the 4:3 picture's shape, or fill the screen |
