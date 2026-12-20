@@ -4,8 +4,8 @@ Thanks to Electronic Arts and EA Black Box for the original game, and to NDRWhun
 
 You need your own copy of the PC game, patched to version 1.4. Copy the whole installed game folder (the one holding `Speed.exe`, `Cars`, `Tracks`, `Movies` and the rest) into `ports/nfsug1/gamedata/`. These `Speed.exe` files work:
 
-- the US or European 1.4 exe;
-- the copy-protected exe that EA's official 1.4 patch installs (US or European).
+- the no-DVD US or European 1.4 exe, with every release;
+- the copy-protected exe that EA's official 1.4 patch installs (US or European), only in a binary built with `NFSU_EMBED_EXE=ON`, which embeds a copy of the game's executable and so is for the builder's own use. The releases don't have it.
 
 Version 1.0 and the other early versions don't work: patch the game to 1.4 first. The package holds no game data.
 

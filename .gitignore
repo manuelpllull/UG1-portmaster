@@ -57,3 +57,6 @@ __pycache__/
 # Python packages fetched by tools/recompiler/bootstrap.py
 /.pydeps/
 
+
+# Release packages (tools/release.py)
+/dist/

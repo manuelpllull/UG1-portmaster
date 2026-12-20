@@ -35,8 +35,10 @@ for the screen's own aspect ratio.
 ## Requirements
 
 - Need for Speed Underground for PC, **patched to version 1.4** (your own copy). These `Speed.exe` files work:
-  - the US or European 1.4 exe;
-  - the copy-protected exe that EA's official 1.4 patch installs (US or European).
+  - the no-DVD US or European 1.4 exe, with every release;
+  - the copy-protected exe that EA's official 1.4 patch installs (US or European), only in a binary you build
+    yourself with `NFSU_EMBED_EXE=ON`. That binary embeds a copy of the game's executable, so it is for your own use
+    and is never published; the releases don't have it.
 
   Version 1.0 and the other early versions don't work.
 - A handheld with [PortMaster](https://portmaster.games) and 32-bit ARM (armhf) support: SDL2 and OpenGL ES.
@@ -172,6 +174,12 @@ settings file of the package.
 | `tools/` | recompiler, glyph art and PC smoke tests (`tools/smoke/`, a 32-bit x86 build with `-DNFSU_X86_TEST=ON`) |
 | `portmaster/` | the PortMaster package |
 | `docs/` | porting and performance notes |
+
+## Releases
+
+`python tools/release.py build` builds the armhf binary in Docker without the embedded executable, packages
+`nfsug1.zip` for PortMaster and checks it; `publish` creates the draft GitHub release. GitHub Actions checks every push
+and verifies a release when it is published. See [docs/RELEASING.md](docs/RELEASING.md).
 
 ## Credits
 

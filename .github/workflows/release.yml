@@ -1,0 +1,45 @@
+name: Verify release
+
+# `python tools/release.py publish` creates a draft release with nfsug1.zip, built on the maintainer's machine from
+# the player's own Speed.exe. When the release is published this checks what was uploaded; a zip that fails the
+# checks (a binary that embeds the game's executable, game files in the zip, a bad launcher or checksum) sends the
+# release back to draft.
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to verify, such as v1.0.2
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  verify:
+    name: Verify the uploaded package
+    runs-on: ubuntu-latest
+    env:
+      TAG: ${{ github.event.release.tag_name || inputs.tag }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.release.tag_name || inputs.tag }}
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Download the release assets
+        run: gh release download "$TAG" --pattern 'nfsug1.zip*' --dir dist
+
+      - name: Verify the package
+        run: python tools/release.py verify dist/nfsug1.zip --sha256 dist/nfsug1.zip.sha256
+
+      - name: Return the release to draft when it fails
+        if: failure()
+        run: |
+          gh release edit "$TAG" --draft
+          echo "::error::$TAG failed verification and is a draft again"

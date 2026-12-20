@@ -1,0 +1,49 @@
+name: CI
+
+# Checks every push and pull request. The game's code is generated from the player's own Speed.exe, so CI cannot
+# build the binary: it compiles the runtime sources that need no game files, and checks the package sources.
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Runtime and package sources
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Check the Python tools
+        run: python -I -m compileall -q tools
+
+      - name: Check the launcher and the package sources
+        run: |
+          bash -n portmaster/NFSUG1.sh
+          python tools/release.py check
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build the armhf build image
+        uses: docker/build-push-action@v6
+        with:
+          context: portmaster
+          file: portmaster/Dockerfile.armhf
+          load: true
+          tags: nfsu-portmaster-armhf
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Compile the runtime for armhf
+        run: |
+          docker run --rm -v "$PWD:/src" -w /src --entrypoint sh nfsu-portmaster-armhf -c '
+            cmake -S . -B /tmp/check -G Ninja -DCMAKE_TOOLCHAIN_FILE=cmake/armhf-linux.cmake \
+                  -DNFSU_RUNTIME_CHECK=ON -DNFSU_GENERATED_DIR=/tmp/no-generated-code &&
+            ninja -C /tmp/check'
